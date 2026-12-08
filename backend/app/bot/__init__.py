@@ -1,0 +1,1 @@
+"""VisionBOT Discord bot package."""

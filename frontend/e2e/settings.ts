@@ -1,0 +1,12 @@
+export const webOrigin = "http://127.0.0.1:3100";
+export const apiOrigin = "http://127.0.0.1:18080";
+export const authSecret = "visionbot-browser-qa-secret-used-only-for-local-tests";
+export const guildId = "90071992547409931";
+export const roleId = "90071992547409932";
+export const categoryId = "90071992547409933";
+export const channelId = "90071992547409934";
+export const discordGrant = "fake-discord-access-token-for-qa";
+export const backendToken = "fake-visionbot-jwt-for-qa";
+export const jobId = "42".repeat(16);
+export const snapshotId = "89fa9c7f-2ea6-4ca6-98aa-dafb89a06a0b";
+export const jobPath = `/ws/guilds/${guildId}/jobs/${jobId}`;
