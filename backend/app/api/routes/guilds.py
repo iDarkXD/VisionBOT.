@@ -22,6 +22,7 @@ from app.api.discord_rest import (
     ZeroTrustDeniedError,
     validate_plan_hierarchy,
 )
+from app.api.rollback import build_rollback_plan
 from app.api.security import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.reconcile_events import JOB_EVENT_TTL_SECONDS
@@ -306,8 +307,10 @@ async def rollback_guild_snapshot(
             detail="Snapshot guild_id mismatch.",
         )
 
+    rollback_plan = build_rollback_plan(context.live_tree, target_tree)
+
     try:
-        validate_plan_hierarchy(context, target_tree)
+        validate_plan_hierarchy(context, rollback_plan)
     except ZeroTrustDeniedError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -329,7 +332,7 @@ async def rollback_guild_snapshot(
         actor_id=current_user.user_id,
         source="api_rollback",
         snapshot_id=str(target_snapshot.id),
-        plan=target_tree,
+        plan=rollback_plan,
     )
     await _enqueue_reconcile_job(redis=redis, settings=settings, job=job)
 
