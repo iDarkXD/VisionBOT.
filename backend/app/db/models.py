@@ -133,3 +133,29 @@ class AuditLog(Base):
     )
 
     guild: Mapped[Guild] = relationship(back_populates="audit_logs")
+
+
+class ResourceIdMapping(Base):
+    """Guild-scoped lineage mapping original snapshot IDs to their latest recreated Discord IDs."""
+
+    __tablename__ = "resource_id_mappings"
+    __table_args__ = (
+        Index("ix_resource_id_mappings_guild_current", "guild_id", "resource_kind", "current_id"),
+    )
+
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guilds.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    resource_kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    source_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    current_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )

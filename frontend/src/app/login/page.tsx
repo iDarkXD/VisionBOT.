@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ShieldCheck, Layers, GitBranch, Zap } from "lucide-react";
 import { auth, signIn } from "@/lib/auth";
@@ -54,6 +55,18 @@ export default async function LoginPage() {
             Continue with Discord OAuth2
           </button>
         </form>
+
+        <footer className="mt-6 flex items-center justify-center gap-4 border-t border-slate-800/80 pt-4 text-xs text-slate-400">
+          <Link href="/terms" className="transition hover:text-slate-200">
+            Condiciones del Servicio
+          </Link>
+          <span aria-hidden="true" className="text-slate-700">
+            •
+          </span>
+          <Link href="/privacy" className="transition hover:text-slate-200">
+            Política de Privacidad
+          </Link>
+        </footer>
       </div>
     </main>
   );

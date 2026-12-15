@@ -162,6 +162,8 @@ visionbot/
 
 ### HITO 4: Dashboard Web (Next.js 15) y Empaquetado de Producción
 
+[Guía de arranque local en Windows](ARRANQUE.md)
+
 **Estado de QA** · [Evaluación del Hito 4](QA-HITO-4.md).
 
 - **Construcción (Neon):**

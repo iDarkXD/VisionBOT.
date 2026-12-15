@@ -35,6 +35,15 @@ _REST_CHANNEL_TYPE_MAP: dict[int, ChannelType] = {
     15: "forum",
 }
 
+_SYSTEM_CHANNEL_FIELDS: tuple[str, ...] = (
+    "system_channel_id",
+    "rules_channel_id",
+    "public_updates_channel_id",
+    "safety_alerts_channel_id",
+    "afk_channel_id",
+    "widget_channel_id",
+)
+
 
 class DiscordAPIError(Exception):
     """Raised when Discord REST API returns an unexpected HTTP status."""
@@ -172,16 +181,23 @@ def build_tree_from_rest(
             )
         )
 
+    protected_channel_ids: set[int] = set()
+    for field in _SYSTEM_CHANNEL_FIELDS:
+        raw_id = guild_data.get(field)
+        if raw_id is not None and str(raw_id).isdigit():
+            protected_channel_ids.add(int(raw_id))
+
     raw_channels = [c for c in channels_data if int(c.get("type", -1)) in _REST_CHANNEL_TYPE_MAP]
     for ch in sorted(
         raw_channels,
         key=lambda c: (int(c.get("parent_id") or 0), int(c.get("position", 0))),
     ):
         ch_type = _REST_CHANNEL_TYPE_MAP[int(ch["type"])]
+        channel_id = int(ch["id"])
         parent_raw = ch.get("parent_id")
         channels.append(
             ChannelSchema(
-                id=int(ch["id"]),
+                id=channel_id,
                 name=str(ch["name"]),
                 type=ch_type,
                 position=int(ch.get("position", 0)),
@@ -192,7 +208,7 @@ def build_tree_from_rest(
                 bitrate=int(ch["bitrate"]) if ch.get("bitrate") is not None else None,
                 user_limit=int(ch["user_limit"]) if ch.get("user_limit") is not None else None,
                 overwrites=_parse_rest_overwrites(ch.get("permission_overwrites", [])),
-                protected=False,
+                protected=channel_id in protected_channel_ids,
                 delete=False,
             )
         )

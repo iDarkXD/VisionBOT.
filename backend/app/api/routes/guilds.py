@@ -27,7 +27,7 @@ from app.api.security import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.reconcile_events import JOB_EVENT_TTL_SECONDS
 from app.db.models import GuildSnapshot
-from app.db.repository import ensure_guild
+from app.db.repository import ensure_guild, load_resource_mappings
 from app.db.session import get_db_session
 from app.schemas.api import (
     AuthenticatedUserSchema,
@@ -307,7 +307,25 @@ async def rollback_guild_snapshot(
             detail="Snapshot guild_id mismatch.",
         )
 
-    rollback_plan = build_rollback_plan(context.live_tree, target_tree)
+    try:
+        persisted_roles, persisted_cats, persisted_chans = await load_resource_mappings(
+            db,
+            guild_id=guild_id,
+        )
+    except SQLAlchemyError as exc:
+        logger.error("Failed to load resource mappings for guild %s: %s", guild_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load rollback resource mappings.",
+        ) from exc
+
+    rollback_plan = build_rollback_plan(
+        context.live_tree,
+        target_tree,
+        persisted_role_map=persisted_roles,
+        persisted_category_map=persisted_cats,
+        persisted_channel_map=persisted_chans,
+    )
 
     try:
         validate_plan_hierarchy(context, rollback_plan)

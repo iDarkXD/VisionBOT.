@@ -8,6 +8,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bot.client import VisionBotClient
+from app.bot.core.reconciler import ResourceMapCallback
 from app.schemas.jobs import ReconcileJobSchema
 from app.schemas.structure import GuildTreeSchema, ReconcileResultSchema
 
@@ -19,6 +20,17 @@ def make_job() -> ReconcileJobSchema:
         actor_id=200,
         plan=GuildTreeSchema(guild_id=100, guild_name="Server"),
     )
+
+
+def test_worker_recovery_backoff_stays_capped_after_many_retries() -> None:
+    bot = VisionBotClient(recovery_defer_seconds=5.0, max_recovery_defer_seconds=60.0)
+    message_id = "1-0"
+
+    assert [bot._defer_message(message_id) for _ in range(5)] == [5, 10, 20, 40, 60]
+    assert all(bot._defer_message(message_id) == 60 for _ in range(1100))
+
+    bot._clear_deferred_message(message_id)
+    assert bot._defer_message(message_id) == 5
 
 
 async def test_worker_retries_when_audit_write_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,3 +123,30 @@ async def test_worker_only_emits_terminal_event_after_audit_is_saved(
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.terminal and event.level == "success"
+
+
+async def test_deploy_temp_id_cannot_record_rollback_lineage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = VisionBotClient()
+    job = make_job()
+    guild = Mock(spec=discord.Guild)
+    guild.fetch_member.return_value.guild_permissions = discord.Permissions(manage_guild=True)
+    monkeypatch.setattr(bot, "get_guild", lambda _: guild)
+    lineage = AsyncMock()
+    checkpoint = AsyncMock()
+    monkeypatch.setattr(bot, "_persist_resource_lineage", lineage)
+    monkeypatch.setattr(bot, "_save_resource_mapping", checkpoint)
+
+    async def reconcile(
+        *, on_resource_mapped: ResourceMapCallback, **_: object
+    ) -> ReconcileResultSchema:
+        await on_resource_mapped("channel", "rb_ch_250", 300)
+        return ReconcileResultSchema(job_id=job.job_id, guild_id=job.guild_id, success=True)
+
+    monkeypatch.setattr(bot.reconciler, "reconcile", reconcile)
+    async with bot:
+        await bot.process_reconcile_job(job)
+
+    lineage.assert_not_awaited()
+    checkpoint.assert_awaited_once_with(job.job_id, "channel", "rb_ch_250", 300)

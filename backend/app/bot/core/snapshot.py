@@ -85,7 +85,32 @@ def _serialize_category(category: discord.CategoryChannel) -> CategorySchema:
     )
 
 
-def _serialize_channel(channel: discord.abc.GuildChannel) -> ChannelSchema | None:
+_SYSTEM_CHANNEL_ATTRS: tuple[str, ...] = (
+    "system_channel",
+    "rules_channel",
+    "public_updates_channel",
+    "safety_alerts_channel",
+    "afk_channel",
+    "widget_channel",
+)
+
+
+def _protected_channel_ids(guild: discord.Guild) -> set[int]:
+    """Collect IDs of Discord system channels that must never be purged automatically."""
+    protected: set[int] = set()
+    for attr in _SYSTEM_CHANNEL_ATTRS:
+        ch = getattr(guild, attr, None)
+        ch_id = getattr(ch, "id", None)
+        if isinstance(ch_id, int):
+            protected.add(ch_id)
+    return protected
+
+
+def _serialize_channel(
+    channel: discord.abc.GuildChannel,
+    *,
+    protected: bool = False,
+) -> ChannelSchema | None:
     """Serialize a supported guild channel into ChannelSchema, returning None if unsupported."""
     mapped_type = _CHANNEL_TYPE_MAP.get(channel.type)
     if mapped_type is None:
@@ -109,7 +134,7 @@ def _serialize_channel(channel: discord.abc.GuildChannel) -> ChannelSchema | Non
         bitrate=bitrate,
         user_limit=user_limit,
         overwrites=_serialize_overwrites(channel.overwrites),
-        protected=False,
+        protected=protected,
         delete=False,
     )
 
@@ -122,12 +147,13 @@ def capture_guild_snapshot(guild: discord.Guild) -> GuildTreeSchema:
         for category in sorted(guild.categories, key=lambda c: c.position)
     ]
 
+    protected_ids = _protected_channel_ids(guild)
     channels: list[ChannelSchema] = []
     non_category_channels: list[Any] = [
         ch for ch in guild.channels if not isinstance(ch, discord.CategoryChannel)
     ]
     for channel in sorted(non_category_channels, key=lambda ch: (ch.category_id or 0, ch.position)):
-        serialized = _serialize_channel(channel)
+        serialized = _serialize_channel(channel, protected=channel.id in protected_ids)
         if serialized is not None:
             channels.append(serialized)
 

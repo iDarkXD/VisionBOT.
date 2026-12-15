@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -14,11 +16,16 @@ from dotenv import load_dotenv
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.bot.core.rate_guard import RedisRateGuard
-from app.bot.core.reconciler import GuildReconciler, RateGuardProtocol
+from app.bot.core.reconciler import (
+    CreationRecoveryPendingError,
+    GuildReconciler,
+    RateGuardProtocol,
+)
 from app.core.config import get_settings
 from app.core.reconcile_events import (
     JOB_EVENT_TTL_SECONDS,
@@ -26,7 +33,7 @@ from app.core.reconcile_events import (
     reconcile_events_channel,
 )
 from app.db.models import AuditLog
-from app.db.repository import ensure_guild
+from app.db.repository import ensure_guild, upsert_resource_mapping
 from app.db.session import close_db_and_redis, get_redis_client, get_session_factory
 from app.schemas.jobs import ReconcileJobSchema
 from app.schemas.structure import ReconcileEventSchema, ReconcileResultSchema
@@ -41,7 +48,22 @@ DEFAULT_EXTENSIONS: tuple[str, ...] = (
 )
 
 JOB_MAP_KEY_PREFIX = "visionbot:job_maps"
+JOB_INTENT_KEY_PREFIX = "visionbot:job_intents"
 JOB_MAP_TTL_SECONDS = 86400
+_ROLLBACK_TEMP_PREFIXES: dict[str, str] = {
+    "role": "rb_role_",
+    "category": "rb_cat_",
+    "channel": "rb_ch_",
+}
+
+
+def _parse_rollback_source_id(kind: str, temp_id: str) -> int | None:
+    """Extract the original Discord snowflake from a rollback temp_id if applicable."""
+    prefix = _ROLLBACK_TEMP_PREFIXES.get(kind)
+    if prefix is None or not temp_id.startswith(prefix):
+        return None
+    suffix = temp_id.removeprefix(prefix)
+    return int(suffix) if suffix.isdigit() else None
 
 
 def guild_events_channel(guild_id: int) -> str:
@@ -84,6 +106,9 @@ class VisionBotClient(commands.AutoShardedBot):
         stream_name: str = "visionbot:reconcile_jobs",
         consumer_group: str = "visionbot_workers",
         consumer_name: str = "visionbot_worker_1",
+        claim_idle_ms: int = 30_000,
+        recovery_defer_seconds: float = 5.0,
+        max_recovery_defer_seconds: float = 60.0,
     ) -> None:
         intents = discord.Intents.default()
         intents.guilds = True
@@ -100,6 +125,13 @@ class VisionBotClient(commands.AutoShardedBot):
         self._stream_name = stream_name
         self._consumer_group = consumer_group
         self._consumer_name = consumer_name
+        self._claim_idle_ms = max(0, claim_idle_ms)
+        self._recovery_defer_seconds = max(0.0, recovery_defer_seconds)
+        self._max_recovery_defer_seconds = max(
+            self._recovery_defer_seconds, max_recovery_defer_seconds
+        )
+        self._deferred_until: dict[str, float] = {}
+        self._next_recovery_delay: dict[str, float] = {}
         self._worker_task: asyncio.Task[None] | None = None
 
         resolved_rate_guard = rate_guard or (
@@ -215,6 +247,86 @@ class VisionBotClient(commands.AutoShardedBot):
             pipe.expire(key, JOB_MAP_TTL_SECONDS)
             await pipe.execute()
 
+    async def _load_job_creation_intents(
+        self,
+        job_id: str,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Load pending WAL creation intents for a job from Redis."""
+        if self.redis is None:
+            return {}
+        key = f"{JOB_INTENT_KEY_PREFIX}:{job_id}"
+        raw_map: dict[str, str] = await self.redis.hgetall(key)
+        intents: dict[tuple[str, str], dict[str, Any]] = {}
+        for field, value in raw_map.items():
+            if ":" not in field:
+                continue
+            kind, temp_id = field.split(":", 1)
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                intents[(kind, temp_id)] = parsed
+        return intents
+
+    async def _save_job_creation_intent(
+        self,
+        job_id: str,
+        kind: str,
+        temp_id: str,
+        intent: dict[str, Any],
+    ) -> None:
+        """Persist a durable WAL creation intent in Redis until resolved or aborted."""
+        if self.redis is None:
+            return
+        key = f"{JOB_INTENT_KEY_PREFIX}:{job_id}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hset(key, f"{kind}:{temp_id}", json.dumps(intent))
+            pipe.persist(key)
+            await pipe.execute()
+
+    async def _clear_job_creation_intent(
+        self,
+        job_id: str,
+        kind: str,
+        temp_id: str,
+    ) -> None:
+        """Remove a WAL creation intent once checkpointed or definitively rejected."""
+        if self.redis is None:
+            return
+        key = f"{JOB_INTENT_KEY_PREFIX}:{job_id}"
+        await self.redis.hdel(key, f"{kind}:{temp_id}")
+
+    async def _persist_resource_lineage(
+        self,
+        guild: discord.Guild | None,
+        *,
+        guild_id: int,
+        kind: str,
+        temp_id: str,
+        real_id: int,
+    ) -> None:
+        """Persist rollback source_id -> real_id lineage in PostgreSQL when applicable."""
+        if self.session_factory is None:
+            return
+        source_id = _parse_rollback_source_id(kind, temp_id)
+        if source_id is None:
+            return
+        async with self.session_factory.begin() as session:
+            await ensure_guild(
+                session,
+                guild_id=guild_id,
+                name=guild.name if guild is not None else f"guild-{guild_id}",
+                icon_hash=guild.icon.key if guild is not None and guild.icon is not None else None,
+            )
+            await upsert_resource_mapping(
+                session,
+                guild_id=guild_id,
+                resource_kind=kind,
+                source_id=source_id,
+                current_id=real_id,
+            )
+
     async def _persist_audit_log(
         self,
         *,
@@ -227,7 +339,7 @@ class VisionBotClient(commands.AutoShardedBot):
         summary: str,
         details: dict[str, Any],
     ) -> None:
-        """Persist an audit log entry in PostgreSQL, ensuring the parent guild row exists."""
+        """Persist an audit log entry in PostgreSQL, deduplicating retries by job_id."""
         if self.session_factory is None:
             return
         async with self.session_factory.begin() as session:
@@ -237,6 +349,19 @@ class VisionBotClient(commands.AutoShardedBot):
                 name=guild.name if guild is not None else f"guild-{guild_id}",
                 icon_hash=guild.icon.key if guild is not None and guild.icon is not None else None,
             )
+            if job_id is not None:
+                existing_stmt = select(AuditLog).where(
+                    AuditLog.guild_id == guild_id,
+                    AuditLog.job_id == job_id,
+                    AuditLog.action == action,
+                )
+                existing_log = (await session.execute(existing_stmt)).scalar_one_or_none()
+                if existing_log is not None:
+                    existing_log.status = status
+                    existing_log.summary = summary
+                    existing_log.details = details
+                    return
+
             session.add(
                 AuditLog(
                     guild_id=guild_id,
@@ -305,9 +430,25 @@ class VisionBotClient(commands.AutoShardedBot):
             return result
 
         role_map, category_map, channel_map = await self._load_job_resource_maps(job.job_id)
+        pending_intents = await self._load_job_creation_intents(job.job_id)
 
         async def _checkpoint(kind: str, temp_id: str, real_id: int) -> None:
+            if job.source == "api_rollback":
+                await self._persist_resource_lineage(
+                    guild,
+                    guild_id=job.guild_id,
+                    kind=kind,
+                    temp_id=temp_id,
+                    real_id=real_id,
+                )
             await self._save_resource_mapping(job.job_id, kind, temp_id, real_id)
+            await self._clear_job_creation_intent(job.job_id, kind, temp_id)
+
+        async def _record_intent(kind: str, temp_id: str, intent: dict[str, Any]) -> None:
+            await self._save_job_creation_intent(job.job_id, kind, temp_id, intent)
+
+        async def _clear_intent(kind: str, temp_id: str) -> None:
+            await self._clear_job_creation_intent(job.job_id, kind, temp_id)
 
         result = await self.reconciler.reconcile(
             guild=guild,
@@ -318,6 +459,9 @@ class VisionBotClient(commands.AutoShardedBot):
             initial_category_id_map=category_map,
             initial_channel_id_map=channel_map,
             on_resource_mapped=_checkpoint,
+            pending_creation_intents=pending_intents,
+            on_creation_intent=_record_intent,
+            on_creation_aborted=_clear_intent,
         )
 
         await self._persist_audit_log(
@@ -376,53 +520,185 @@ class VisionBotClient(commands.AutoShardedBot):
             if "BUSYGROUP" not in str(exc):
                 raise
 
+    def _defer_message(self, message_id: str) -> float:
+        """Record exponential backoff deadline for an unverified pending message."""
+        delay = self._next_recovery_delay.get(message_id, self._recovery_defer_seconds)
+        self._next_recovery_delay[message_id] = min(self._max_recovery_defer_seconds, 2 * delay)
+        self._deferred_until[message_id] = time.monotonic() + delay
+        return delay
+
+    def _clear_deferred_message(self, message_id: str) -> None:
+        """Clear local retry backoff metadata once a message is acknowledged."""
+        self._deferred_until.pop(message_id, None)
+        self._next_recovery_delay.pop(message_id, None)
+
+    async def _select_pending_message(
+        self,
+        now: float,
+    ) -> tuple[
+        tuple[str, dict[str, Any]] | None,
+        tuple[float, str, dict[str, Any]] | None,
+    ]:
+        """Scan own pending messages, skipping deferred ones without blocking the queue."""
+        if self.redis is None:
+            return None, None
+
+        batch_size = 10
+        cursor = "0"
+        seen_ids: set[str] = set()
+        earliest_deferred: tuple[float, str, dict[str, Any]] | None = None
+
+        while True:
+            entries = await self.redis.xreadgroup(
+                groupname=self._consumer_group,
+                consumername=self._consumer_name,
+                streams={self._stream_name: cursor},
+                count=batch_size,
+            )
+            if not entries:
+                break
+
+            batch_messages: list[tuple[str, dict[str, Any]]] = []
+            for _stream_name, messages in entries:
+                batch_messages.extend(messages)
+            if not batch_messages:
+                break
+
+            progressed = False
+            for message_id, fields in batch_messages:
+                if message_id in seen_ids:
+                    continue
+                seen_ids.add(message_id)
+                progressed = True
+                cursor = message_id
+
+                defer_until = self._deferred_until.get(message_id, 0.0)
+                if defer_until <= now:
+                    return (message_id, fields), earliest_deferred
+                if earliest_deferred is None or defer_until < earliest_deferred[0]:
+                    earliest_deferred = (defer_until, message_id, fields)
+
+            if not progressed or len(batch_messages) < batch_size:
+                break
+
+        return None, earliest_deferred
+
+    async def _claim_abandoned_message(
+        self,
+        now: float,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Claim an idle pending message from another consumer, skipping locally deferred IDs."""
+        if self.redis is None:
+            return None
+        xautoclaim_fn = getattr(self.redis, "xautoclaim", None)
+        if not callable(xautoclaim_fn):
+            return None
+
+        batch_size = 10
+        claim_cursor = "0-0"
+        seen_cursors: set[str] = set()
+
+        while True:
+            try:
+                claimed = await xautoclaim_fn(
+                    name=self._stream_name,
+                    groupname=self._consumer_group,
+                    consumername=self._consumer_name,
+                    min_idle_time=self._claim_idle_ms,
+                    start_id=claim_cursor,
+                    count=batch_size,
+                )
+            except ResponseError as exc:
+                logger.debug("xautoclaim skipped: %s", exc)
+                return None
+
+            if not isinstance(claimed, (list, tuple)) or len(claimed) < 2:
+                return None
+
+            next_cursor = str(claimed[0])
+            claimed_messages = claimed[1] or []
+            for message_id, fields in claimed_messages:
+                if self._deferred_until.get(message_id, 0.0) <= now:
+                    return (message_id, fields)
+
+            if not next_cursor or next_cursor == "0-0" or next_cursor in seen_cursors:
+                return None
+            seen_cursors.add(next_cursor)
+            claim_cursor = next_cursor
+
     async def consume_stream_once(self, *, block_ms: int = 2000) -> int:
-        """Read and process pending messages from the Redis Stream once; return count processed."""
+        """Read and process one eligible message without letting deferred jobs block new work."""
         if self.redis is None:
             return 0
 
-        entries = await self.redis.xreadgroup(
-            groupname=self._consumer_group,
-            consumername=self._consumer_name,
-            streams={self._stream_name: "0"},
-            count=1,
-        )
-        if not entries or not any(messages for _, messages in entries):
+        now = time.monotonic()
+        selected, earliest_deferred = await self._select_pending_message(now)
+
+        if selected is None:
+            selected = await self._claim_abandoned_message(now)
+
+        if selected is None:
+            read_block_ms: int | None
+            if block_ms > 0 and earliest_deferred is not None:
+                remaining_ms = max(1, int((earliest_deferred[0] - time.monotonic()) * 1000))
+                read_block_ms = min(block_ms, remaining_ms)
+            else:
+                read_block_ms = block_ms or None
+
             entries = await self.redis.xreadgroup(
                 groupname=self._consumer_group,
                 consumername=self._consumer_name,
                 streams={self._stream_name: ">"},
                 count=1,
-                block=block_ms or None,
+                block=read_block_ms,
             )
-        if not entries:
+            if entries:
+                for _stream_name, messages in entries:
+                    if messages:
+                        selected = messages[0]
+                        break
+
+        if selected is None:
+            if block_ms == 0 and earliest_deferred is not None:
+                selected = (earliest_deferred[1], earliest_deferred[2])
+            else:
+                return 0
+
+        message_id, fields = selected
+        raw_payload = fields.get("payload")
+        if not raw_payload:
+            logger.error("Stream message %s missing 'payload' field; acking.", message_id)
+            await self.redis.xack(self._stream_name, self._consumer_group, message_id)
+            self._clear_deferred_message(message_id)
             return 0
 
-        processed = 0
-        for _stream_name, messages in entries:
-            for message_id, fields in messages:
-                raw_payload = fields.get("payload")
-                if not raw_payload:
-                    logger.error("Stream message %s missing 'payload' field; acking.", message_id)
-                    await self.redis.xack(self._stream_name, self._consumer_group, message_id)
-                    continue
+        try:
+            job = ReconcileJobSchema.model_validate_json(raw_payload)
+        except ValidationError as exc:
+            logger.error(
+                "Invalid ReconcileJobSchema in stream message %s: %s",
+                message_id,
+                exc,
+            )
+            await self.redis.xack(self._stream_name, self._consumer_group, message_id)
+            self._clear_deferred_message(message_id)
+            return 0
 
-                try:
-                    job = ReconcileJobSchema.model_validate_json(raw_payload)
-                except ValidationError as exc:
-                    logger.error(
-                        "Invalid ReconcileJobSchema in stream message %s: %s",
-                        message_id,
-                        exc,
-                    )
-                    await self.redis.xack(self._stream_name, self._consumer_group, message_id)
-                    continue
+        try:
+            await self.process_reconcile_job(job)
+        except CreationRecoveryPendingError:
+            delay = self._defer_message(message_id)
+            logger.warning(
+                "Deferred pending message %s (job %s) for %.1fs while awaiting Audit Log.",
+                message_id,
+                job.job_id,
+                delay,
+            )
+            raise
 
-                await self.process_reconcile_job(job)
-                await self.redis.xack(self._stream_name, self._consumer_group, message_id)
-                processed += 1
-
-        return processed
+        await self.redis.xack(self._stream_name, self._consumer_group, message_id)
+        self._clear_deferred_message(message_id)
+        return 1
 
     async def _reconcile_worker_loop(self) -> None:
         """Background consumer loop listening to visionbot:reconcile_jobs."""
@@ -444,6 +720,9 @@ class VisionBotClient(commands.AutoShardedBot):
             except asyncio.CancelledError:
                 logger.info("Redis Streams worker cancelled; shutting down.")
                 raise
+            except CreationRecoveryPendingError as exc:
+                logger.warning("Reconciliation creation recovery deferred: %s", exc)
+                await asyncio.sleep(0.05)
             except (RedisError, SQLAlchemyError, discord.HTTPException) as exc:
                 logger.error("Reconciliation worker error: %s; retrying in 2s.", exc)
                 await asyncio.sleep(2)

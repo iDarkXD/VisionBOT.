@@ -1,18 +1,24 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, create_autospec
 
 import discord
 import pytest
+from discord.http import HTTPClient, Route
 
-from app.bot.core.reconciler import GuildReconciler
+from app.bot.core.reconciler import CreationRecoveryPendingError, GuildReconciler
 from app.schemas.structure import GuildTreeSchema
 
 
 def make_guild() -> Mock:
     guild = Mock(spec=discord.Guild, id=100, owner_id=900)
     guild.name = "Server"
-    guild._state = SimpleNamespace(http=SimpleNamespace(bulk_channel_update=AsyncMock()))
+    guild._state = SimpleNamespace(
+        http=SimpleNamespace(bulk_channel_update=AsyncMock(), get_guild=AsyncMock(return_value={}))
+    )
     guild.get_role.return_value = None
     guild.get_member.return_value = None
     guild.get_channel.return_value = None
@@ -217,6 +223,161 @@ async def test_delete_respects_protected_flags_live_roles_and_resource_type(
     delete_role.assert_not_awaited()
     protected.delete.assert_not_awaited()
     category.delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "system_channel_id",
+        "rules_channel_id",
+        "public_updates_channel_id",
+        "safety_alerts_channel_id",
+    ],
+)
+async def test_purge_rechecks_protection_for_each_channel(field: str) -> None:
+    guild = make_guild()
+    first = named_channel(discord.TextChannel, 500, "old")
+    promoted = named_channel(discord.TextChannel, 501, "new-system-channel")
+    guild.get_channel.side_effect = {500: first, 501: promoted}.get
+    guild._state.http.get_guild.side_effect = [{}, {field: "501"}]
+    plan = make_plan(
+        channels=[
+            {"id": 500, "name": "old", "delete": True},
+            {"id": 501, "name": "new-system-channel", "delete": True},
+        ]
+    )
+
+    result = await GuildReconciler().reconcile(guild, plan)
+
+    assert result.success
+    assert result.channels_deleted == 1
+    first.delete.assert_awaited_once()
+    promoted.delete.assert_not_awaited()
+    assert any("system channel" in warning for warning in result.warnings)
+
+
+async def test_purge_stops_if_discord_cannot_verify_system_channels() -> None:
+    guild = make_guild()
+    channel = named_channel(discord.TextChannel, 500, "old")
+    guild.get_channel.return_value = channel
+    guild._state.http.get_guild.side_effect = discord.HTTPException(
+        SimpleNamespace(status=503, reason="Unavailable"), "Unavailable"
+    )
+
+    result = await GuildReconciler().reconcile(
+        guild, make_plan(channels=[{"id": 500, "name": "old", "delete": True}])
+    )
+
+    assert not result.success
+    assert result.channels_deleted == 0
+    channel.delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("kind", "plan_field", "create_method"),
+    [("role", "roles", "create_role"), ("category", "categories", "create_category")],
+)
+async def test_503_preserves_role_and_category_creation_intents(
+    kind: str, plan_field: str, create_method: str
+) -> None:
+    guild = make_guild()
+    guild.fetch_roles.return_value = []
+    guild.fetch_channels.return_value = []
+    error = discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), "Unavailable")
+    create = getattr(guild, create_method)
+    create.side_effect = error
+    record_intent = AsyncMock()
+    clear_intent = AsyncMock()
+    save_checkpoint = AsyncMock()
+
+    with pytest.raises(CreationRecoveryPendingError) as pending:
+        await GuildReconciler().reconcile(
+            guild,
+            make_plan(**{plan_field: [{"temp_id": "new", "name": "QA"}]}),
+            job_id="qa-503",
+            on_creation_intent=record_intent,
+            on_creation_aborted=clear_intent,
+            on_resource_mapped=save_checkpoint,
+        )
+
+    assert pending.value.__cause__ is error
+    record_intent.assert_awaited_once_with(
+        kind, "new", {"baseline_known": True, "baseline_ids": [], "name": "QA"}
+    )
+    create.assert_awaited_once()
+    clear_intent.assert_not_awaited()
+    save_checkpoint.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["502", "connect_reset", "body_reset"])
+async def test_uncertain_discord_http_creation_sends_only_one_post(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guild = make_guild()
+    guild.fetch_channels.return_value = []
+    http = HTTPClient(asyncio.get_running_loop())
+    http._global_over = asyncio.Event()
+    http._global_over.set()
+    guild._state.http = http
+    transport_error = OSError(10054, "Connection reset")
+    requests: list[tuple[str, str]] = []
+    closed: list[int] = []
+
+    @asynccontextmanager
+    async def request(method: str, url: str, **kwargs: Any) -> AsyncIterator[SimpleNamespace]:
+        requests.append((method, url))
+        first_request = len(requests) == 1
+        if first_request and failure == "connect_reset":
+            raise transport_error
+        status = 502 if first_request and failure == "502" else 201
+        response = SimpleNamespace(
+            status=status,
+            reason="Bad Gateway" if status == 502 else "Created",
+            headers={"content-type": "application/json"},
+            text=AsyncMock(return_value='{"id":"300"}'),
+        )
+        if first_request and failure == "body_reset":
+            response.text.side_effect = transport_error
+        try:
+            yield response
+        finally:
+            closed.append(status)
+
+    async def create_channel(*, name: str, reason: str, **kwargs: Any) -> Mock:
+        data = await http.create_channel(
+            guild.id, discord.ChannelType.text.value, name=name, reason=reason
+        )
+        return named_channel(discord.TextChannel, int(data["id"]), name)
+
+    http._HTTPClient__session = SimpleNamespace(request=request)
+    monkeypatch.setattr("discord.http.asyncio.sleep", AsyncMock())
+    guild.create_text_channel.side_effect = create_channel
+    record_intent = AsyncMock()
+    clear_intent = AsyncMock()
+    save_checkpoint = AsyncMock()
+    plan = make_plan(channels=[{"temp_id": "new", "name": "qa"}])
+
+    with pytest.raises(CreationRecoveryPendingError) as pending:
+        await GuildReconciler().reconcile(
+            guild,
+            plan,
+            job_id="qa-http",
+            on_creation_intent=record_intent,
+            on_creation_aborted=clear_intent,
+            on_resource_mapped=save_checkpoint,
+        )
+
+    assert requests == [("POST", f"{Route.BASE}/guilds/100/channels")]
+    if failure == "502":
+        assert isinstance(pending.value.__cause__, discord.DiscordServerError)
+        assert pending.value.__cause__.status == 502
+        assert closed == [502]
+    else:
+        assert pending.value.__cause__ is transport_error
+        assert closed == ([] if failure == "connect_reset" else [201])
+    record_intent.assert_awaited_once()
+    clear_intent.assert_not_awaited()
+    save_checkpoint.assert_not_awaited()
 
 
 async def test_stage_creation_uses_discord_py_signature() -> None:
