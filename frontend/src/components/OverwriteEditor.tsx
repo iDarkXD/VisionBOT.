@@ -1,9 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { ShieldAlert, Plus, Trash2 } from "lucide-react";
+import { ShieldAlert, Plus, Search, Trash2 } from "lucide-react";
 import {
-  PERMISSION_FLAGS,
+  OVERWRITE_PERMISSION_FLAGS,
+  PERMISSION_CATEGORIES,
   getOverwriteState,
   setOverwriteState,
   type OverwriteState,
@@ -22,6 +23,7 @@ function overwriteKey(ow: PermissionOverwriteNode): string {
 
 export function OverwriteEditor({ overwrites, roles, onChange }: OverwriteEditorProps) {
   const [selectedRoleKey, setSelectedRoleKey] = useState<string>("");
+  const [permQuery, setPermQuery] = useState("");
 
   const activeRoles = roles.filter((r) => !r.delete);
   const existingKeys = new Set(overwrites.map(overwriteKey));
@@ -130,35 +132,67 @@ export function OverwriteEditor({ overwrites, roles, onChange }: OverwriteEditor
                 </button>
               </div>
 
-              <div className="space-y-1.5">
-                {PERMISSION_FLAGS.slice(0, 8).map((flag) => {
-                  const current = getOverwriteState(ow.allow, ow.deny, flag.bit);
+              <div className="mb-2 flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+                  <input
+                    type="text"
+                    value={permQuery}
+                    onChange={(e) => setPermQuery(e.target.value)}
+                    placeholder="Filter overwrite permissions..."
+                    className="w-full rounded border border-slate-800 bg-surface-900 py-1 pl-6 pr-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-brand-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="max-h-72 space-y-3 overflow-y-auto pr-1">
+                {PERMISSION_CATEGORIES.map((cat) => {
+                  const needle = permQuery.trim().toLowerCase();
+                  const flags = OVERWRITE_PERMISSION_FLAGS.filter(
+                    (f) =>
+                      f.category === cat.id &&
+                      (!needle ||
+                        f.label.toLowerCase().includes(needle) ||
+                        f.description.toLowerCase().includes(needle)),
+                  );
+                  if (flags.length === 0) return null;
                   return (
-                    <div
-                      key={flag.key}
-                      className="flex items-center justify-between gap-2 text-[11px]"
-                    >
-                      <span className="text-slate-300">{flag.label}</span>
-                      <div className="inline-flex overflow-hidden rounded border border-slate-700">
-                        {(["deny", "inherit", "allow"] as const).map((state) => (
-                          <button
-                            key={state}
-                            type="button"
-                            onClick={() => handleStateChange(index, flag.bit, state)}
-                            className={`px-2 py-0.5 uppercase transition ${
-                              current === state
-                                ? state === "allow"
-                                  ? "bg-emerald-600 text-white"
-                                  : state === "deny"
-                                    ? "bg-rose-600 text-white"
-                                    : "bg-slate-600 text-white"
-                                : "bg-surface-900 text-slate-400 hover:bg-surface-800"
-                            }`}
+                    <div key={cat.id} className="space-y-1.5">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        {cat.label}
+                      </p>
+                      {flags.map((flag) => {
+                        const current = getOverwriteState(ow.allow, ow.deny, flag.bit);
+                        return (
+                          <div
+                            key={flag.key}
+                            className="flex items-center justify-between gap-2 text-[11px]"
+                            title={flag.description}
                           >
-                            {state === "inherit" ? "/" : state === "allow" ? "✓" : "✕"}
-                          </button>
-                        ))}
-                      </div>
+                            <span className="text-slate-300">{flag.label}</span>
+                            <div className="inline-flex overflow-hidden rounded border border-slate-700">
+                              {(["deny", "inherit", "allow"] as const).map((state) => (
+                                <button
+                                  key={state}
+                                  type="button"
+                                  onClick={() => handleStateChange(index, flag.bit, state)}
+                                  className={`px-2 py-0.5 uppercase transition ${
+                                    current === state
+                                      ? state === "allow"
+                                        ? "bg-emerald-600 text-white"
+                                        : state === "deny"
+                                          ? "bg-rose-600 text-white"
+                                          : "bg-slate-600 text-white"
+                                      : "bg-surface-900 text-slate-400 hover:bg-surface-800"
+                                  }`}
+                                >
+                                  {state === "inherit" ? "/" : state === "allow" ? "✓" : "✕"}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   );
                 })}

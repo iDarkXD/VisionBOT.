@@ -10,6 +10,17 @@ venv/
 out/
 dist/
 build/
+*.tsbuildinfo
+
+# Testing & caches
+test-results/
+playwright-report/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+.coverage
+htmlcov/
 
 # Environment variables
 .env

@@ -483,3 +483,98 @@ async def test_missing_checkpoint_resources_are_not_created_again() -> None:
     guild.create_role.assert_not_awaited()
     guild.create_category.assert_not_awaited()
     guild.create_text_channel.assert_not_awaited()
+
+
+async def test_phase4_and_phase5_use_local_created_cache_on_gateway_lag() -> None:
+    guild = make_guild()
+    category = named_channel(discord.CategoryChannel, 400, "Internal")
+    channel = named_channel(discord.TextChannel, 500, "updates")
+    # Simulate Gateway cache lag: get_channel returns None immediately after creation
+    guild.get_channel.return_value = None
+    guild.create_category.return_value = category
+    guild.create_text_channel.return_value = channel
+    plan = make_plan(
+        categories=[{"temp_id": "cat", "name": "Internal", "position": 2}],
+        channels=[{"temp_id": "ch", "name": "updates", "category_temp_id": "cat", "position": 3}],
+    )
+
+    result = await GuildReconciler().reconcile(guild, plan)
+
+    assert result.success
+    assert guild.create_text_channel.await_args.kwargs["category"] is category
+    guild._state.http.bulk_channel_update.assert_awaited_once_with(
+        100,
+        [{"id": 400, "position": 2}, {"id": 500, "position": 3}],
+        reason="VisionBOT declarative reconciliation",
+    )
+
+
+async def test_non_admin_actor_cannot_grant_unowned_channel_overwrites() -> None:
+    guild = make_guild()
+    actor = Mock(
+        spec=discord.Member,
+        id=800,
+        guild_permissions=discord.Permissions(manage_guild=True, manage_channels=True),
+    )
+    plan = make_plan(
+        channels=[
+            {
+                "temp_id": "sec",
+                "name": "secret",
+                "overwrites": [
+                    {
+                        "target_type": "member",
+                        "target_id": 800,
+                        "allow": discord.Permissions(manage_messages=True).value,
+                    }
+                ],
+            }
+        ]
+    )
+
+    result = await GuildReconciler().reconcile(guild, plan, actor=actor)
+
+    assert not result.success
+    assert "cannot grant unowned channel permissions" in result.errors[0]
+    guild.create_text_channel.assert_not_awaited()
+
+
+async def test_topic_none_vs_empty_and_rateguard_validation_order() -> None:
+    guild = make_guild()
+    channel = named_channel(discord.TextChannel, 500, "updates")
+    channel.category_id = None
+    channel.topic = ""
+    channel.nsfw = False
+    channel.slowmode_delay = 0
+    channel.overwrites = {}
+    guild.get_channel.side_effect = {500: channel}.get
+    reserve = AsyncMock(return_value=True)
+    rate_guard = SimpleNamespace(
+        can_rename_channel=AsyncMock(return_value=True),
+        record_channel_rename=AsyncMock(),
+        reserve_channel_rename=reserve,
+    )
+
+    # topic=None vs existing topic="" must be idempotent (no RateGuard reservation)
+    res_idle = await GuildReconciler(rate_guard=rate_guard).reconcile(
+        guild, make_plan(channels=[{"id": 500, "name": "updates", "topic": None}])
+    )
+    assert res_idle.success
+    assert res_idle.channels_updated == 0
+    reserve.assert_not_awaited()
+
+    # Invalid overwrite resolution must fail BEFORE reserving RateGuard quota
+    res_bad_ow = await GuildReconciler(rate_guard=rate_guard).reconcile(
+        guild,
+        make_plan(
+            channels=[
+                {
+                    "id": 500,
+                    "name": "renamed",
+                    "overwrites": [{"target_type": "role", "target_id": 999, "allow": 1024}],
+                }
+            ]
+        ),
+    )
+    assert not res_bad_ow.success
+    reserve.assert_not_awaited()

@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Iterator
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 from uuid import uuid4
 
 import aiohttp
 import discord
 
+from app.bot.core.http_guard import UncertainCreationTransportError, single_attempt_creation
+from app.bot.core.recovery import (
+    CreationRecoveryPendingError,
+    build_creation_intent,
+    is_definitive_client_rejection,
+    matches_channel_type,
+    resolve_pending_creation,
+)
 from app.schemas.structure import (
     CategorySchema,
     ChannelSchema,
@@ -31,104 +37,16 @@ ResourceMapCallback = Callable[[str, str, int], Awaitable[None]]
 CreationIntentCallback = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 CreationClearCallback = Callable[[str, str], Awaitable[None]]
 
-
-class CreationRecoveryPendingError(RuntimeError):
-    """Raised when an in-flight creation intent cannot be verified without duplication risk."""
-
-
-class _UncertainCreationTransportError(RuntimeError):
-    """Wraps transport OSErrors during POST creations so discord.py cannot auto-retry them."""
-
-    def __init__(self, original: BaseException) -> None:
-        super().__init__(str(original))
-        self.original = original
-
-
-_SINGLE_ATTEMPT_CREATION_ACTIVE: ContextVar[bool] = ContextVar(
-    "visionbot_single_attempt_creation",
-    default=False,
-)
-
-_HTTP_SESSION_ATTRS: tuple[str, ...] = ("_HTTPClient__session", "_session", "session")
-
-
-class _SingleAttemptRequestCM:
-    """Async context manager that aborts discord.py retries on uncertain POST creation outcomes."""
-
-    def __init__(self, inner_cm: Any, method: str) -> None:
-        self._inner_cm = inner_cm
-        self._method = method.upper()
-
-    async def __aenter__(self) -> Any:
-        if not _SINGLE_ATTEMPT_CREATION_ACTIVE.get() or self._method != "POST":
-            return await self._inner_cm.__aenter__()
-
-        try:
-            response = await self._inner_cm.__aenter__()
-        except OSError as exc:
-            raise _UncertainCreationTransportError(exc) from exc
-
-        status = getattr(response, "status", None)
-        if isinstance(status, int) and status >= 500:
-            data: Any = ""
-            text_fn = getattr(response, "text", None)
-            if callable(text_fn):
-                try:
-                    data = await text_fn()
-                except (aiohttp.ClientError, OSError, UnicodeDecodeError, TypeError):
-                    data = ""
-            await self._inner_cm.__aexit__(None, None, None)
-            raise discord.DiscordServerError(response, data)
-        return response
-
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
-        result = await self._inner_cm.__aexit__(exc_type, exc, tb)
-        if (
-            _SINGLE_ATTEMPT_CREATION_ACTIVE.get()
-            and self._method == "POST"
-            and exc is not None
-            and isinstance(exc, OSError)
-        ):
-            raise _UncertainCreationTransportError(exc) from exc
-        return result
-
-
-class _SingleAttemptSessionProxy:
-    """Transparent aiohttp.ClientSession proxy enforcing single-attempt POST creations."""
-
-    def __init__(self, session: Any) -> None:
-        object.__setattr__(self, "_session", session)
-
-    def request(self, *args: Any, **kwargs: Any) -> Any:
-        session = object.__getattribute__(self, "_session")
-        inner_cm = session.request(*args, **kwargs)
-        method = args[0] if args else kwargs.get("method", "")
-        if not isinstance(method, str):
-            return inner_cm
-        return _SingleAttemptRequestCM(inner_cm, method)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(object.__getattribute__(self, "_session"), name)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        setattr(object.__getattribute__(self, "_session"), name, value)
-
-
-_CHANNEL_TYPE_CLASSES: dict[str, tuple[type[Any], ...]] = {
-    "text": (discord.TextChannel,),
-    "announcement": (discord.TextChannel,),
-    "voice": (discord.VoiceChannel,),
-    "stage": (discord.StageChannel,),
-    "forum": (discord.ForumChannel,),
-}
-
-_DISCORD_CHANNEL_TYPE_MAP: dict[str, discord.ChannelType] = {
-    "text": discord.ChannelType.text,
-    "voice": discord.ChannelType.voice,
-    "announcement": discord.ChannelType.news,
-    "stage": discord.ChannelType.stage_voice,
-    "forum": discord.ChannelType.forum,
-}
+__all__ = [
+    "CreationClearCallback",
+    "CreationIntentCallback",
+    "CreationRecoveryPendingError",
+    "EventPublisher",
+    "GuildReconciler",
+    "NoOpRateGuard",
+    "RateGuardProtocol",
+    "ResourceMapCallback",
+]
 
 
 class RateGuardProtocol(Protocol):
@@ -189,230 +107,13 @@ class GuildReconciler:
         self._event_publisher = event_publisher
         self._audit_reason = audit_reason
         self._guild_semaphores: dict[int, asyncio.Semaphore] = {}
-
-    @staticmethod
-    def _ensure_single_attempt_http_guard(guild: discord.Guild) -> None:
-        """Install the transparent single-attempt proxy on discord.py's HTTPClient session."""
-        state = getattr(guild, "_state", None)
-        http = getattr(state, "http", None)
-        if http is None:
-            return
-        for attr in _HTTP_SESSION_ATTRS:
-            session = getattr(http, attr, None)
-            if session is None:
-                continue
-            if isinstance(session, _SingleAttemptSessionProxy):
-                return
-            if callable(getattr(session, "request", None)):
-                setattr(http, attr, _SingleAttemptSessionProxy(session))
-                return
-
-    @contextlib.contextmanager
-    def _single_attempt_creation(self, guild: discord.Guild) -> Iterator[None]:
-        """Disable discord.py 5xx/OSError auto-retries for the enclosed POST creation call."""
-        self._ensure_single_attempt_http_guard(guild)
-        token = _SINGLE_ATTEMPT_CREATION_ACTIVE.set(True)
-        try:
-            yield
-        finally:
-            _SINGLE_ATTEMPT_CREATION_ACTIVE.reset(token)
+        self._guild_locks: dict[int, asyncio.Lock] = {}
 
     def _creation_reason(self, job_id: str, kind: str, temp_id: str | None) -> str:
         """Build an audit reason carrying a deterministic job/temp_id recovery marker."""
         if not temp_id:
             return self._audit_reason
         return f"{self._audit_reason} [job:{job_id} ref:{kind}:{temp_id}]"
-
-    @staticmethod
-    def _is_definitive_client_rejection(exc: BaseException) -> bool:
-        """Return True when Discord definitively rejected a creation without applying it."""
-        if isinstance(exc, (ValueError, discord.Forbidden)):
-            return True
-        if isinstance(exc, discord.HTTPException):
-            return getattr(exc, "status", None) in (400, 403, 404)
-        return False
-
-    async def _recover_created_resource_id(
-        self,
-        guild: discord.Guild,
-        *,
-        job_id: str,
-        kind: str,
-        temp_id: str,
-        channel_type: str | None = None,
-    ) -> int | None:
-        """Recover a verified resource ID from Discord's Audit Log (marker + bot attribution)."""
-        audit_logs_fn = getattr(guild, "audit_logs", None)
-        if not callable(audit_logs_fn):
-            return None
-
-        action = (
-            discord.AuditLogAction.role_create
-            if kind == "role"
-            else discord.AuditLogAction.channel_create
-        )
-        marker = f"[job:{job_id} ref:{kind}:{temp_id}]"
-        me = getattr(guild, "me", None)
-        bot_id = getattr(me, "id", None)
-        if not isinstance(bot_id, int):
-            return None
-
-        try:
-            async for entry in audit_logs_fn(limit=25, action=action):
-                reason = getattr(entry, "reason", None)
-                if not isinstance(reason, str) or not reason.endswith(marker):
-                    continue
-
-                entry_user = getattr(entry, "user", None)
-                raw_user_id = getattr(entry_user, "id", None)
-                if not isinstance(raw_user_id, int):
-                    raw_user_id = getattr(entry, "user_id", None)
-                if raw_user_id != bot_id:
-                    continue
-
-                target = getattr(entry, "target", None)
-                target_id = getattr(target, "id", None)
-                if not isinstance(target_id, int):
-                    continue
-                if kind == "role":
-                    if guild.get_role(target_id) is not None:
-                        return target_id
-                elif kind == "category":
-                    if isinstance(guild.get_channel(target_id), discord.CategoryChannel):
-                        return target_id
-                else:
-                    existing = guild.get_channel(target_id)
-                    if existing is None or isinstance(existing, discord.CategoryChannel):
-                        continue
-                    if channel_type is not None and not self._matches_channel_type(
-                        existing, channel_type
-                    ):
-                        continue
-                    return target_id
-        except (discord.Forbidden, discord.HTTPException, TypeError, AttributeError) as exc:
-            logger.debug(
-                "Audit log recovery unavailable for %s %s in guild %s: %s",
-                kind,
-                temp_id,
-                guild.id,
-                exc,
-            )
-        return None
-
-    async def _collect_live_items(self, guild: discord.Guild, kind: str) -> list[Any] | None:
-        """Fetch or read concrete live Discord resources for WAL baseline/diff recovery."""
-        if kind == "role":
-            fetch_fn = getattr(guild, "fetch_roles", None)
-            if callable(fetch_fn):
-                try:
-                    fetched = await fetch_fn()
-                    if isinstance(fetched, (list, tuple)):
-                        return list(fetched)
-                except (discord.Forbidden, discord.HTTPException, TypeError):
-                    pass
-            cached = getattr(guild, "roles", None)
-            return list(cached) if isinstance(cached, (list, tuple)) else None
-
-        fetch_fn = getattr(guild, "fetch_channels", None)
-        if callable(fetch_fn):
-            try:
-                fetched = await fetch_fn()
-                if isinstance(fetched, (list, tuple)):
-                    if kind == "category":
-                        return [c for c in fetched if isinstance(c, discord.CategoryChannel)]
-                    return [c for c in fetched if not isinstance(c, discord.CategoryChannel)]
-            except (discord.Forbidden, discord.HTTPException, TypeError):
-                pass
-
-        if kind == "category":
-            cats = getattr(guild, "categories", None)
-            if isinstance(cats, (list, tuple)):
-                return list(cats)
-        chans = getattr(guild, "channels", None)
-        if isinstance(chans, (list, tuple)):
-            if kind == "category":
-                return [c for c in chans if isinstance(c, discord.CategoryChannel)]
-            return [c for c in chans if not isinstance(c, discord.CategoryChannel)]
-        return None
-
-    @staticmethod
-    def _matches_channel_type(channel: Any, expected_type: str) -> bool:
-        """Check whether a live Discord channel matches the expected ChannelType."""
-        ch_type = getattr(channel, "type", None)
-        expected_enum = _DISCORD_CHANNEL_TYPE_MAP.get(expected_type)
-        if isinstance(ch_type, discord.ChannelType) and expected_enum is not None:
-            return ch_type == expected_enum
-        classes = _CHANNEL_TYPE_CLASSES.get(expected_type)
-        return isinstance(channel, classes) if classes is not None else True
-
-    async def _recover_from_live_diff(
-        self,
-        guild: discord.Guild,
-        *,
-        kind: str,
-        intent: dict[str, Any],
-        name: str,
-        claimed_ids: set[int],
-        channel_type: str | None = None,
-        category_id: int | None = None,
-    ) -> int | None:
-        """Recover a uniquely created resource by diffing live guild state against WAL baseline."""
-        if not intent.get("baseline_known", False):
-            return None
-        items = await self._collect_live_items(guild, kind)
-        if items is None:
-            return None
-
-        baseline_ids = {
-            int(item_id)
-            for item_id in intent.get("baseline_ids", [])
-            if isinstance(item_id, int) or (isinstance(item_id, str) and item_id.isdigit())
-        }
-        matches: list[int] = []
-        for item in items:
-            item_id = getattr(item, "id", None)
-            if not isinstance(item_id, int) or item_id in baseline_ids or item_id in claimed_ids:
-                continue
-            if getattr(item, "name", None) != name:
-                continue
-            if kind == "channel":
-                if channel_type is not None and not self._matches_channel_type(item, channel_type):
-                    continue
-                if getattr(item, "category_id", None) != category_id:
-                    continue
-            matches.append(item_id)
-
-        return matches[0] if len(matches) == 1 else None
-
-    async def _build_creation_intent(
-        self,
-        guild: discord.Guild,
-        *,
-        kind: str,
-        name: str,
-        channel_type: str | None = None,
-        category_id: int | None = None,
-    ) -> dict[str, Any]:
-        """Build a WAL creation intent capturing pre-existing resource IDs before mutation."""
-        items = await self._collect_live_items(guild, kind)
-        baseline_known = items is not None
-        baseline_ids = (
-            sorted(
-                item_id for item in items if isinstance(item_id := getattr(item, "id", None), int)
-            )
-            if items is not None
-            else []
-        )
-        intent: dict[str, Any] = {
-            "baseline_known": baseline_known,
-            "baseline_ids": baseline_ids,
-            "name": name,
-        }
-        if channel_type is not None:
-            intent["type"] = channel_type
-        if category_id is not None:
-            intent["category_id"] = category_id
-        return intent
 
     async def _fetch_live_protected_channel_ids(self, guild: discord.Guild) -> set[int] | None:
         """Collect current Discord system channel IDs directly before executing Phase 6 purge."""
@@ -457,6 +158,14 @@ class GuildReconciler:
             semaphore = asyncio.Semaphore(2)
             self._guild_semaphores[guild_id] = semaphore
         return semaphore
+
+    def _get_guild_lock(self, guild_id: int) -> asyncio.Lock:
+        """Return the per-guild asyncio.Lock serializing concurrent reconciliations."""
+        lock = self._guild_locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._guild_locks[guild_id] = lock
+        return lock
 
     async def _emit(
         self,
@@ -573,6 +282,32 @@ class GuildReconciler:
             signature[(target_kind, target.id)] = (allow.value, deny.value)
         return signature
 
+    def _check_actor_overwrite_permissions(
+        self,
+        actor: discord.Member | None,
+        *,
+        existing_overwrites: dict[Any, discord.PermissionOverwrite],
+        desired_overwrites: dict[Any, discord.PermissionOverwrite],
+        resource_name: str,
+    ) -> str | None:
+        """Ensure non-admin actors cannot grant overwrite permissions they do not possess."""
+        if actor is None:
+            return None
+        actor_perms = actor.guild_permissions
+        if actor_perms.administrator:
+            return None
+
+        actor_mask = actor_perms.value
+        current = self._overwrites_signature(existing_overwrites)
+        desired = self._overwrites_signature(desired_overwrites)
+        for target in current.keys() | desired.keys():
+            was_allowed, was_denied = current.get(target, (0, 0))
+            now_allowed, now_denied = desired.get(target, (0, 0))
+            granted = (now_allowed & ~was_allowed) | (was_denied & ~now_denied)
+            if granted & ~actor_mask:
+                return f"Actor cannot grant unowned channel permissions on '{resource_name}'."
+        return None
+
     async def reconcile(
         self,
         guild: discord.Guild,
@@ -614,80 +349,102 @@ class GuildReconciler:
             result.success = False
             return result
 
-        semaphore = self._get_semaphore(guild.id)
+        guild_lock = self._get_guild_lock(guild.id)
+        async with guild_lock:
+            semaphore = self._get_semaphore(guild.id)
 
-        await self._emit(
-            job_id=resolved_job_id,
-            guild_id=guild.id,
-            phase=0,
-            level="info",
-            message=f"Starting 6-phase DAG reconciliation for guild '{guild.name}' ({guild.id}).",
-            result=result,
-        )
+            await self._emit(
+                job_id=resolved_job_id,
+                guild_id=guild.id,
+                phase=0,
+                level="info",
+                message=(
+                    f"Starting 6-phase DAG reconciliation for guild '{guild.name}' ({guild.id})."
+                ),
+                result=result,
+            )
 
-        created_roles: dict[int, discord.Role] = {}
-        await self._phase_1_roles(
-            guild,
-            plan,
-            actor,
-            semaphore,
-            resolved_job_id,
-            result,
-            created_roles,
-            on_resource_mapped,
-            intents,
-            on_creation_intent,
-            on_creation_aborted,
-        )
-        await self._phase_2_role_positions(
-            guild, plan, actor, semaphore, resolved_job_id, result, created_roles
-        )
-        await self._phase_3_categories(
-            guild,
-            plan,
-            semaphore,
-            resolved_job_id,
-            result,
-            created_roles,
-            on_resource_mapped,
-            intents,
-            on_creation_intent,
-            on_creation_aborted,
-        )
-        await self._phase_4_channels(
-            guild,
-            plan,
-            semaphore,
-            resolved_job_id,
-            result,
-            created_roles,
-            on_resource_mapped,
-            intents,
-            on_creation_intent,
-            on_creation_aborted,
-        )
-        await self._phase_5_channel_positions(guild, plan, semaphore, resolved_job_id, result)
-        if not result.errors:
-            await self._phase_6_safe_purge(guild, plan, actor, semaphore, resolved_job_id, result)
+            created_roles: dict[int, discord.Role] = {}
+            created_categories: dict[int, discord.CategoryChannel] = {}
+            created_channels: dict[int, discord.abc.GuildChannel] = {}
 
-        result.success = len(result.errors) == 0
-        await self._emit(
-            job_id=resolved_job_id,
-            guild_id=guild.id,
-            phase=6,
-            level="success" if result.success else "warning",
-            message=(
-                f"Reconciliation finished (success={result.success}): "
-                f"roles +{result.roles_created}/~{result.roles_updated}"
-                f"/-{result.roles_deleted}, "
-                f"categories +{result.categories_created}/~{result.categories_updated}"
-                f"/-{result.categories_deleted}, "
-                f"channels +{result.channels_created}/~{result.channels_updated}"
-                f"/-{result.channels_deleted}."
-            ),
-            result=result,
-        )
-        return result
+            await self._phase_1_roles(
+                guild,
+                plan,
+                actor,
+                semaphore,
+                resolved_job_id,
+                result,
+                created_roles,
+                on_resource_mapped,
+                intents,
+                on_creation_intent,
+                on_creation_aborted,
+            )
+            await self._phase_2_role_positions(
+                guild, plan, actor, semaphore, resolved_job_id, result, created_roles
+            )
+            await self._phase_3_categories(
+                guild,
+                plan,
+                actor,
+                semaphore,
+                resolved_job_id,
+                result,
+                created_roles,
+                created_categories,
+                on_resource_mapped,
+                intents,
+                on_creation_intent,
+                on_creation_aborted,
+            )
+            await self._phase_4_channels(
+                guild,
+                plan,
+                actor,
+                semaphore,
+                resolved_job_id,
+                result,
+                created_roles,
+                created_categories,
+                created_channels,
+                on_resource_mapped,
+                intents,
+                on_creation_intent,
+                on_creation_aborted,
+            )
+            await self._phase_5_channel_positions(
+                guild,
+                plan,
+                semaphore,
+                resolved_job_id,
+                result,
+                created_categories,
+                created_channels,
+            )
+            if not result.errors:
+                await self._phase_6_safe_purge(
+                    guild, plan, actor, semaphore, resolved_job_id, result
+                )
+
+            result.success = len(result.errors) == 0
+            await self._emit(
+                job_id=resolved_job_id,
+                guild_id=guild.id,
+                phase=6,
+                level="success" if result.success else "warning",
+                message=(
+                    f"Reconciliation finished (success={result.success}): "
+                    f"roles +{result.roles_created}/~{result.roles_updated}"
+                    f"/-{result.roles_deleted}, "
+                    f"categories +{result.categories_created}/~{result.categories_updated}"
+                    f"/-{result.categories_deleted}, "
+                    f"channels +{result.channels_created}/~{result.channels_updated}"
+                    f"/-{result.channels_deleted}."
+                ),
+                result=result,
+            )
+            return result
 
     async def _phase_1_roles(
         self,
@@ -712,6 +469,18 @@ class GuildReconciler:
             message="Phase 1: Reconciling roles (create & update).",
             result=result,
         )
+
+        baseline_cache: dict[str, list[int] | None] = {"ids": None}
+
+        async def _emit_phase(level: str, message: str) -> None:
+            await self._emit(
+                job_id=job_id,
+                guild_id=guild.id,
+                phase=1,
+                level=level,  # type: ignore[arg-type]
+                message=message,
+                result=result,
+            )
 
         for role_spec in plan.roles:
             if role_spec.delete:
@@ -748,58 +517,19 @@ class GuildReconciler:
                     continue
 
             if resolved_spec.id is None and resolved_spec.temp_id is not None:
-                recovered_id = await self._recover_created_resource_id(
+                recovered_id = await resolve_pending_creation(
                     guild,
                     job_id=job_id,
                     kind="role",
                     temp_id=resolved_spec.temp_id,
+                    name=resolved_spec.name,
+                    id_map=result.role_id_map,
+                    pending_intents=pending_intents,
+                    on_resource_mapped=on_resource_mapped,
+                    emit_event=_emit_phase,
                 )
-                intent = (pending_intents or {}).get(("role", resolved_spec.temp_id))
                 if recovered_id is not None:
-                    result.role_id_map[resolved_spec.temp_id] = recovered_id
-                    if on_resource_mapped is not None:
-                        await on_resource_mapped("role", resolved_spec.temp_id, recovered_id)
-                    if pending_intents is not None:
-                        pending_intents.pop(("role", resolved_spec.temp_id), None)
                     resolved_spec = resolved_spec.model_copy(update={"id": recovered_id})
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=1,
-                        level="info",
-                        message=(
-                            f"Recovered previously created role '{resolved_spec.name}' "
-                            f"(id={recovered_id}, temp_id={resolved_spec.temp_id})."
-                        ),
-                        result=result,
-                    )
-                elif intent is not None:
-                    candidate_id = await self._recover_from_live_diff(
-                        guild,
-                        kind="role",
-                        intent=intent,
-                        name=resolved_spec.name,
-                        claimed_ids=set(result.role_id_map.values()),
-                    )
-                    candidate_note = (
-                        f" (unverified inventory candidate id={candidate_id} not adopted)"
-                        if candidate_id is not None
-                        else ""
-                    )
-                    message = (
-                        f"Pending creation intent for role '{resolved_spec.name}' "
-                        f"(job_id={job_id}, temp_id={resolved_spec.temp_id}) could not be "
-                        f"verified in Audit Log{candidate_note}; deferring retry."
-                    )
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=1,
-                        level="warning",
-                        message=message,
-                        result=result,
-                    )
-                    raise CreationRecoveryPendingError(message)
 
             if resolved_spec.id is None:
                 await self._create_role(
@@ -809,6 +539,7 @@ class GuildReconciler:
                     job_id,
                     result,
                     created_roles,
+                    baseline_cache,
                     on_resource_mapped,
                     on_creation_intent,
                     on_creation_aborted,
@@ -826,6 +557,7 @@ class GuildReconciler:
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        baseline_cache: dict[str, list[int] | None],
         on_resource_mapped: ResourceMapCallback | None = None,
         on_creation_intent: CreationIntentCallback | None = None,
         on_creation_aborted: CreationClearCallback | None = None,
@@ -834,11 +566,17 @@ class GuildReconciler:
         intent_recorded = False
         try:
             if spec.temp_id is not None and on_creation_intent is not None:
-                intent = await self._build_creation_intent(guild, kind="role", name=spec.name)
+                intent, next_baseline = await build_creation_intent(
+                    guild,
+                    kind="role",
+                    name=spec.name,
+                    cached_baseline_ids=baseline_cache["ids"],
+                )
+                baseline_cache["ids"] = next_baseline
                 await on_creation_intent("role", spec.temp_id, intent)
                 intent_recorded = True
             async with semaphore:
-                with self._single_attempt_creation(guild):
+                with single_attempt_creation(guild):
                     created = await guild.create_role(
                         name=spec.name,
                         permissions=discord.Permissions(spec.permissions),
@@ -848,6 +586,8 @@ class GuildReconciler:
                         reason=self._creation_reason(job_id, "role", spec.temp_id),
                     )
             created_roles[created.id] = created
+            if baseline_cache["ids"] is not None:
+                baseline_cache["ids"].append(created.id)
             if spec.temp_id is not None:
                 result.role_id_map[spec.temp_id] = created.id
                 if on_resource_mapped is not None:
@@ -864,14 +604,14 @@ class GuildReconciler:
         except (
             discord.Forbidden,
             discord.HTTPException,
-            _UncertainCreationTransportError,
+            UncertainCreationTransportError,
             aiohttp.ClientError,
             TimeoutError,
             OSError,
         ) as exc:
-            cause = exc.original if isinstance(exc, _UncertainCreationTransportError) else exc
+            cause = exc.original if isinstance(exc, UncertainCreationTransportError) else exc
             if intent_recorded and spec.temp_id is not None:
-                if self._is_definitive_client_rejection(cause):
+                if is_definitive_client_rejection(cause):
                     if on_creation_aborted is not None:
                         await on_creation_aborted("role", spec.temp_id)
                 else:
@@ -1064,10 +804,12 @@ class GuildReconciler:
         self,
         guild: discord.Guild,
         plan: GuildTreeSchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        created_categories: dict[int, discord.CategoryChannel],
         on_resource_mapped: ResourceMapCallback | None = None,
         pending_intents: dict[tuple[str, str], dict[str, Any]] | None = None,
         on_creation_intent: CreationIntentCallback | None = None,
@@ -1083,6 +825,18 @@ class GuildReconciler:
             result=result,
         )
 
+        baseline_cache: dict[str, list[int] | None] = {"ids": None}
+
+        async def _emit_phase(level: str, message: str) -> None:
+            await self._emit(
+                job_id=job_id,
+                guild_id=guild.id,
+                phase=3,
+                level=level,  # type: ignore[arg-type]
+                message=message,
+                result=result,
+            )
+
         for cat_spec in plan.categories:
             if cat_spec.delete:
                 continue
@@ -1097,67 +851,31 @@ class GuildReconciler:
                 resolved_spec = resolved_spec.model_copy(update={"id": mapped_id})
 
             if resolved_spec.id is None and resolved_spec.temp_id is not None:
-                recovered_id = await self._recover_created_resource_id(
+                recovered_id = await resolve_pending_creation(
                     guild,
                     job_id=job_id,
                     kind="category",
                     temp_id=resolved_spec.temp_id,
+                    name=resolved_spec.name,
+                    id_map=result.category_id_map,
+                    pending_intents=pending_intents,
+                    on_resource_mapped=on_resource_mapped,
+                    emit_event=_emit_phase,
                 )
-                intent = (pending_intents or {}).get(("category", resolved_spec.temp_id))
                 if recovered_id is not None:
-                    result.category_id_map[resolved_spec.temp_id] = recovered_id
-                    if on_resource_mapped is not None:
-                        await on_resource_mapped("category", resolved_spec.temp_id, recovered_id)
-                    if pending_intents is not None:
-                        pending_intents.pop(("category", resolved_spec.temp_id), None)
                     resolved_spec = resolved_spec.model_copy(update={"id": recovered_id})
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=3,
-                        level="info",
-                        message=(
-                            f"Recovered previously created category '{resolved_spec.name}' "
-                            f"(id={recovered_id}, temp_id={resolved_spec.temp_id})."
-                        ),
-                        result=result,
-                    )
-                elif intent is not None:
-                    candidate_id = await self._recover_from_live_diff(
-                        guild,
-                        kind="category",
-                        intent=intent,
-                        name=resolved_spec.name,
-                        claimed_ids=set(result.category_id_map.values()),
-                    )
-                    candidate_note = (
-                        f" (unverified inventory candidate id={candidate_id} not adopted)"
-                        if candidate_id is not None
-                        else ""
-                    )
-                    message = (
-                        f"Pending creation intent for category '{resolved_spec.name}' "
-                        f"(job_id={job_id}, temp_id={resolved_spec.temp_id}) could not be "
-                        f"verified in Audit Log{candidate_note}; deferring retry."
-                    )
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=3,
-                        level="warning",
-                        message=message,
-                        result=result,
-                    )
-                    raise CreationRecoveryPendingError(message)
 
             if resolved_spec.id is None:
                 await self._create_category(
                     guild,
                     resolved_spec,
+                    actor,
                     semaphore,
                     job_id,
                     result,
                     created_roles,
+                    created_categories,
+                    baseline_cache,
                     on_resource_mapped,
                     on_creation_intent,
                     on_creation_aborted,
@@ -1166,17 +884,20 @@ class GuildReconciler:
                 if resolved_spec.temp_id is not None:
                     result.category_id_map[resolved_spec.temp_id] = resolved_spec.id
                 await self._update_category(
-                    guild, resolved_spec, semaphore, job_id, result, created_roles
+                    guild, resolved_spec, actor, semaphore, job_id, result, created_roles
                 )
 
     async def _create_category(
         self,
         guild: discord.Guild,
         spec: CategorySchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        created_categories: dict[int, discord.CategoryChannel],
+        baseline_cache: dict[str, list[int] | None],
         on_resource_mapped: ResourceMapCallback | None = None,
         on_creation_intent: CreationIntentCallback | None = None,
         on_creation_aborted: CreationClearCallback | None = None,
@@ -1187,17 +908,43 @@ class GuildReconciler:
             overwrites = self._resolve_overwrites(
                 guild, spec.overwrites, result.role_id_map, created_roles
             )
+            overwrite_err = self._check_actor_overwrite_permissions(
+                actor,
+                existing_overwrites={},
+                desired_overwrites=overwrites,
+                resource_name=spec.name,
+            )
+            if overwrite_err is not None:
+                await self._emit(
+                    job_id=job_id,
+                    guild_id=guild.id,
+                    phase=3,
+                    level="error",
+                    message=overwrite_err,
+                    result=result,
+                )
+                return
+
             if spec.temp_id is not None and on_creation_intent is not None:
-                intent = await self._build_creation_intent(guild, kind="category", name=spec.name)
+                intent, next_baseline = await build_creation_intent(
+                    guild,
+                    kind="category",
+                    name=spec.name,
+                    cached_baseline_ids=baseline_cache["ids"],
+                )
+                baseline_cache["ids"] = next_baseline
                 await on_creation_intent("category", spec.temp_id, intent)
                 intent_recorded = True
             async with semaphore:
-                with self._single_attempt_creation(guild):
+                with single_attempt_creation(guild):
                     created = await guild.create_category(
                         name=spec.name,
                         overwrites=overwrites,
                         reason=self._creation_reason(job_id, "category", spec.temp_id),
                     )
+            created_categories[created.id] = created
+            if baseline_cache["ids"] is not None:
+                baseline_cache["ids"].append(created.id)
             if spec.temp_id is not None:
                 result.category_id_map[spec.temp_id] = created.id
                 if on_resource_mapped is not None:
@@ -1216,14 +963,14 @@ class GuildReconciler:
         except (
             discord.HTTPException,
             ValueError,
-            _UncertainCreationTransportError,
+            UncertainCreationTransportError,
             aiohttp.ClientError,
             TimeoutError,
             OSError,
         ) as exc:
-            cause = exc.original if isinstance(exc, _UncertainCreationTransportError) else exc
+            cause = exc.original if isinstance(exc, UncertainCreationTransportError) else exc
             if intent_recorded and spec.temp_id is not None:
-                if self._is_definitive_client_rejection(cause):
+                if is_definitive_client_rejection(cause):
                     if on_creation_aborted is not None:
                         await on_creation_aborted("category", spec.temp_id)
                 else:
@@ -1253,6 +1000,7 @@ class GuildReconciler:
         self,
         guild: discord.Guild,
         spec: CategorySchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
@@ -1275,33 +1023,51 @@ class GuildReconciler:
         changes: dict[str, Any] = {}
         renamed = False
 
-        if existing.name != spec.name:
-            can_rename = self._reserve_rename or self._rate_guard.can_rename_channel
-            if await can_rename(existing.id):
-                changes["name"] = spec.name
-                renamed = True
-            else:
-                result.skipped_rate_limited += 1
-                await self._emit(
-                    job_id=job_id,
-                    guild_id=guild.id,
-                    phase=3,
-                    level="warning",
-                    message=(
-                        f"RateGuard skipped renaming category id={existing.id} "
-                        f"('{existing.name}' -> '{spec.name}'); continuing."
-                    ),
-                    result=result,
-                )
-
         try:
             desired_overwrites = self._resolve_overwrites(
                 guild, spec.overwrites, result.role_id_map, created_roles
             )
+            overwrite_err = self._check_actor_overwrite_permissions(
+                actor,
+                existing_overwrites=existing.overwrites,
+                desired_overwrites=desired_overwrites,
+                resource_name=spec.name,
+            )
+            if overwrite_err is not None:
+                await self._emit(
+                    job_id=job_id,
+                    guild_id=guild.id,
+                    phase=3,
+                    level="error",
+                    message=overwrite_err,
+                    result=result,
+                )
+                return
+
             if self._overwrites_signature(existing.overwrites) != self._overwrites_signature(
                 desired_overwrites
             ):
                 changes["overwrites"] = desired_overwrites
+
+            if existing.name != spec.name:
+                can_rename = self._reserve_rename or self._rate_guard.can_rename_channel
+                if await can_rename(existing.id):
+                    changes["name"] = spec.name
+                    renamed = True
+                else:
+                    result.skipped_rate_limited += 1
+                    await self._emit(
+                        job_id=job_id,
+                        guild_id=guild.id,
+                        phase=3,
+                        level="warning",
+                        message=(
+                            f"RateGuard skipped renaming category id={existing.id} "
+                            f"('{existing.name}' -> '{spec.name}'); continuing."
+                        ),
+                        result=result,
+                    )
+
             if not changes:
                 return
             async with semaphore:
@@ -1334,10 +1100,13 @@ class GuildReconciler:
         self,
         guild: discord.Guild,
         plan: GuildTreeSchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        created_categories: dict[int, discord.CategoryChannel],
+        created_channels: dict[int, discord.abc.GuildChannel],
         on_resource_mapped: ResourceMapCallback | None = None,
         pending_intents: dict[tuple[str, str], dict[str, Any]] | None = None,
         on_creation_intent: CreationIntentCallback | None = None,
@@ -1353,6 +1122,18 @@ class GuildReconciler:
             result=result,
         )
 
+        baseline_cache: dict[str, list[int] | None] = {"ids": None}
+
+        async def _emit_phase(level: str, message: str) -> None:
+            await self._emit(
+                job_id=job_id,
+                guild_id=guild.id,
+                phase=4,
+                level=level,  # type: ignore[arg-type]
+                message=message,
+                result=result,
+            )
+
         for chan_spec in plan.channels:
             if chan_spec.delete:
                 continue
@@ -1367,75 +1148,39 @@ class GuildReconciler:
                 resolved_spec = resolved_spec.model_copy(update={"id": mapped_id})
 
             if resolved_spec.id is None and resolved_spec.temp_id is not None:
-                recovered_id = await self._recover_created_resource_id(
+                expected_cat_id = (
+                    result.category_id_map.get(resolved_spec.category_temp_id)
+                    if resolved_spec.category_temp_id is not None
+                    else resolved_spec.category_id
+                )
+                recovered_id = await resolve_pending_creation(
                     guild,
                     job_id=job_id,
                     kind="channel",
                     temp_id=resolved_spec.temp_id,
+                    name=resolved_spec.name,
+                    id_map=result.channel_id_map,
+                    pending_intents=pending_intents,
+                    on_resource_mapped=on_resource_mapped,
+                    emit_event=_emit_phase,
                     channel_type=resolved_spec.type,
+                    category_id=expected_cat_id,
                 )
-                intent = (pending_intents or {}).get(("channel", resolved_spec.temp_id))
                 if recovered_id is not None:
-                    result.channel_id_map[resolved_spec.temp_id] = recovered_id
-                    if on_resource_mapped is not None:
-                        await on_resource_mapped("channel", resolved_spec.temp_id, recovered_id)
-                    if pending_intents is not None:
-                        pending_intents.pop(("channel", resolved_spec.temp_id), None)
                     resolved_spec = resolved_spec.model_copy(update={"id": recovered_id})
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=4,
-                        level="info",
-                        message=(
-                            f"Recovered previously created channel '{resolved_spec.name}' "
-                            f"(id={recovered_id}, temp_id={resolved_spec.temp_id})."
-                        ),
-                        result=result,
-                    )
-                elif intent is not None:
-                    expected_cat_id = (
-                        result.category_id_map.get(resolved_spec.category_temp_id)
-                        if resolved_spec.category_temp_id is not None
-                        else resolved_spec.category_id
-                    )
-                    candidate_id = await self._recover_from_live_diff(
-                        guild,
-                        kind="channel",
-                        intent=intent,
-                        name=resolved_spec.name,
-                        claimed_ids=set(result.channel_id_map.values()),
-                        channel_type=resolved_spec.type,
-                        category_id=expected_cat_id,
-                    )
-                    candidate_note = (
-                        f" (unverified inventory candidate id={candidate_id} not adopted)"
-                        if candidate_id is not None
-                        else ""
-                    )
-                    message = (
-                        f"Pending creation intent for channel '{resolved_spec.name}' "
-                        f"(job_id={job_id}, temp_id={resolved_spec.temp_id}) could not be "
-                        f"verified in Audit Log{candidate_note}; deferring retry."
-                    )
-                    await self._emit(
-                        job_id=job_id,
-                        guild_id=guild.id,
-                        phase=4,
-                        level="warning",
-                        message=message,
-                        result=result,
-                    )
-                    raise CreationRecoveryPendingError(message)
 
             if resolved_spec.id is None:
                 await self._create_channel(
                     guild,
                     resolved_spec,
+                    actor,
                     semaphore,
                     job_id,
                     result,
                     created_roles,
+                    created_categories,
+                    created_channels,
+                    baseline_cache,
                     on_resource_mapped,
                     on_creation_intent,
                     on_creation_aborted,
@@ -1444,7 +1189,14 @@ class GuildReconciler:
                 if resolved_spec.temp_id is not None:
                     result.channel_id_map[resolved_spec.temp_id] = resolved_spec.id
                 await self._update_channel(
-                    guild, resolved_spec, semaphore, job_id, result, created_roles
+                    guild,
+                    resolved_spec,
+                    actor,
+                    semaphore,
+                    job_id,
+                    result,
+                    created_roles,
+                    created_categories,
                 )
 
     def _resolve_category(
@@ -1452,6 +1204,7 @@ class GuildReconciler:
         guild: discord.Guild,
         spec: ChannelSchema,
         category_id_map: dict[str, int],
+        created_categories: dict[int, discord.CategoryChannel] | None = None,
     ) -> discord.CategoryChannel | None:
         """Resolve parent category by real ID or newly created category_temp_id."""
         cat_id = (
@@ -1463,7 +1216,9 @@ class GuildReconciler:
             if spec.category_temp_id is None:
                 return None
             raise ValueError(f"Cannot resolve category {spec.category_temp_id}.")
-        channel = guild.get_channel(cat_id)
+        channel = guild.get_channel(cat_id) or (
+            created_categories.get(cat_id) if created_categories is not None else None
+        )
         if not isinstance(channel, discord.CategoryChannel):
             raise ValueError(f"Cannot resolve category {cat_id}.")
         return channel
@@ -1472,10 +1227,14 @@ class GuildReconciler:
         self,
         guild: discord.Guild,
         spec: ChannelSchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        created_categories: dict[int, discord.CategoryChannel],
+        created_channels: dict[int, discord.abc.GuildChannel],
+        baseline_cache: dict[str, list[int] | None],
         on_resource_mapped: ResourceMapCallback | None = None,
         on_creation_intent: CreationIntentCallback | None = None,
         on_creation_aborted: CreationClearCallback | None = None,
@@ -1483,23 +1242,44 @@ class GuildReconciler:
         """Create a new channel of the specified type with resolved category and overwrites."""
         intent_recorded = False
         try:
-            category = self._resolve_category(guild, spec, result.category_id_map)
+            category = self._resolve_category(
+                guild, spec, result.category_id_map, created_categories
+            )
             overwrites = self._resolve_overwrites(
                 guild, spec.overwrites, result.role_id_map, created_roles
             )
+            overwrite_err = self._check_actor_overwrite_permissions(
+                actor,
+                existing_overwrites={},
+                desired_overwrites=overwrites,
+                resource_name=spec.name,
+            )
+            if overwrite_err is not None:
+                await self._emit(
+                    job_id=job_id,
+                    guild_id=guild.id,
+                    phase=4,
+                    level="error",
+                    message=overwrite_err,
+                    result=result,
+                )
+                return
+
             if spec.temp_id is not None and on_creation_intent is not None:
-                intent = await self._build_creation_intent(
+                intent, next_baseline = await build_creation_intent(
                     guild,
                     kind="channel",
                     name=spec.name,
                     channel_type=spec.type,
                     category_id=category.id if category is not None else None,
+                    cached_baseline_ids=baseline_cache["ids"],
                 )
+                baseline_cache["ids"] = next_baseline
                 await on_creation_intent("channel", spec.temp_id, intent)
                 intent_recorded = True
             creation_reason = self._creation_reason(job_id, "channel", spec.temp_id)
             async with semaphore:
-                with self._single_attempt_creation(guild):
+                with single_attempt_creation(guild):
                     if spec.type in ("text", "announcement"):
                         created: discord.abc.GuildChannel = await guild.create_text_channel(
                             name=spec.name,
@@ -1547,6 +1327,9 @@ class GuildReconciler:
                             reason=creation_reason,
                         )
 
+            created_channels[created.id] = created
+            if baseline_cache["ids"] is not None:
+                baseline_cache["ids"].append(created.id)
             if spec.temp_id is not None:
                 result.channel_id_map[spec.temp_id] = created.id
                 if on_resource_mapped is not None:
@@ -1566,14 +1349,14 @@ class GuildReconciler:
         except (
             discord.HTTPException,
             ValueError,
-            _UncertainCreationTransportError,
+            UncertainCreationTransportError,
             aiohttp.ClientError,
             TimeoutError,
             OSError,
         ) as exc:
-            cause = exc.original if isinstance(exc, _UncertainCreationTransportError) else exc
+            cause = exc.original if isinstance(exc, UncertainCreationTransportError) else exc
             if intent_recorded and spec.temp_id is not None:
-                if self._is_definitive_client_rejection(cause):
+                if is_definitive_client_rejection(cause):
                     if on_creation_aborted is not None:
                         await on_creation_aborted("channel", spec.temp_id)
                 else:
@@ -1603,10 +1386,12 @@ class GuildReconciler:
         self,
         guild: discord.Guild,
         spec: ChannelSchema,
+        actor: discord.Member | None,
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
         created_roles: dict[int, discord.Role],
+        created_categories: dict[int, discord.CategoryChannel],
     ) -> None:
         """Idempotently update an existing channel, guarding name/topic edits via RateGuard."""
         assert spec.id is not None
@@ -1625,53 +1410,26 @@ class GuildReconciler:
         changes: dict[str, Any] = {}
         rename_or_topic_changed = False
 
-        name_diff = existing.name != spec.name
-        current_topic: str | None = getattr(existing, "topic", None)
-        topic_supported = spec.type in ("text", "announcement", "forum")
-        topic_diff = topic_supported and current_topic != spec.topic
+        if not matches_channel_type(existing, spec.type):
+            await self._emit(
+                job_id=job_id,
+                guild_id=guild.id,
+                phase=4,
+                level="warning",
+                message=(
+                    f"Channel id={existing.id} ('{existing.name}') type mismatch with plan "
+                    f"type '{spec.type}'; skipping incompatible type-specific fields."
+                ),
+                result=result,
+            )
 
-        if name_diff or topic_diff:
-            can_rename = self._reserve_rename or self._rate_guard.can_rename_channel
-            if await can_rename(existing.id):
-                if name_diff:
-                    changes["name"] = spec.name
-                if topic_diff:
-                    changes["topic"] = spec.topic
-                rename_or_topic_changed = True
-            else:
-                result.skipped_rate_limited += 1
-                await self._emit(
-                    job_id=job_id,
-                    guild_id=guild.id,
-                    phase=4,
-                    level="warning",
-                    message=(
-                        f"RateGuard skipped name/topic edit for channel id={existing.id} "
-                        f"('{existing.name}'); applying remaining changes."
-                    ),
-                    result=result,
-                )
-
-        if hasattr(existing, "nsfw") and bool(getattr(existing, "nsfw", False)) != spec.nsfw:
-            changes["nsfw"] = spec.nsfw
-
-        if (
-            spec.type in ("text", "announcement", "forum")
-            and int(getattr(existing, "slowmode_delay", 0) or 0) != spec.slowmode_delay
-        ):
-            changes["slowmode_delay"] = spec.slowmode_delay
-
-        if spec.type in ("voice", "stage"):
-            if spec.bitrate is not None and getattr(existing, "bitrate", None) != spec.bitrate:
-                changes["bitrate"] = spec.bitrate
-            if (
-                spec.user_limit is not None
-                and getattr(existing, "user_limit", None) != spec.user_limit
-            ):
-                changes["user_limit"] = spec.user_limit
+        is_text_like = isinstance(existing, (discord.TextChannel, discord.ForumChannel))
+        is_voice_like = isinstance(existing, (discord.VoiceChannel, discord.StageChannel))
 
         try:
-            desired_category = self._resolve_category(guild, spec, result.category_id_map)
+            desired_category = self._resolve_category(
+                guild, spec, result.category_id_map, created_categories
+            )
             desired_category_id = desired_category.id if desired_category is not None else None
             if existing.category_id != desired_category_id:
                 changes["category"] = desired_category
@@ -1679,10 +1437,74 @@ class GuildReconciler:
             desired_overwrites = self._resolve_overwrites(
                 guild, spec.overwrites, result.role_id_map, created_roles
             )
+            overwrite_err = self._check_actor_overwrite_permissions(
+                actor,
+                existing_overwrites=existing.overwrites,
+                desired_overwrites=desired_overwrites,
+                resource_name=spec.name,
+            )
+            if overwrite_err is not None:
+                await self._emit(
+                    job_id=job_id,
+                    guild_id=guild.id,
+                    phase=4,
+                    level="error",
+                    message=overwrite_err,
+                    result=result,
+                )
+                return
+
             if self._overwrites_signature(existing.overwrites) != self._overwrites_signature(
                 desired_overwrites
             ):
                 changes["overwrites"] = desired_overwrites
+
+            if hasattr(existing, "nsfw") and bool(getattr(existing, "nsfw", False)) != spec.nsfw:
+                changes["nsfw"] = spec.nsfw
+
+            if (
+                is_text_like
+                and spec.type in ("text", "announcement", "forum")
+                and int(getattr(existing, "slowmode_delay", 0) or 0) != spec.slowmode_delay
+            ):
+                changes["slowmode_delay"] = spec.slowmode_delay
+
+            if is_voice_like and spec.type in ("voice", "stage"):
+                if spec.bitrate is not None and getattr(existing, "bitrate", None) != spec.bitrate:
+                    changes["bitrate"] = spec.bitrate
+                if (
+                    spec.user_limit is not None
+                    and getattr(existing, "user_limit", None) != spec.user_limit
+                ):
+                    changes["user_limit"] = spec.user_limit
+
+            name_diff = existing.name != spec.name
+            current_topic: str | None = getattr(existing, "topic", None)
+            topic_supported = is_text_like and spec.type in ("text", "announcement", "forum")
+            topic_diff = topic_supported and (current_topic or "") != (spec.topic or "")
+
+            if name_diff or topic_diff:
+                can_rename = self._reserve_rename or self._rate_guard.can_rename_channel
+                if await can_rename(existing.id):
+                    if name_diff:
+                        changes["name"] = spec.name
+                    if topic_diff:
+                        changes["topic"] = spec.topic
+                    rename_or_topic_changed = True
+                else:
+                    result.skipped_rate_limited += 1
+                    await self._emit(
+                        job_id=job_id,
+                        guild_id=guild.id,
+                        phase=4,
+                        level="warning",
+                        message=(
+                            f"RateGuard skipped name/topic edit for channel id={existing.id} "
+                            f"('{existing.name}'); applying remaining changes."
+                        ),
+                        result=result,
+                    )
+
             if not changes:
                 return
             async with semaphore:
@@ -1701,7 +1523,7 @@ class GuildReconciler:
                 ),
                 result=result,
             )
-        except (discord.HTTPException, ValueError) as exc:
+        except (discord.HTTPException, ValueError, TypeError) as exc:
             await self._emit(
                 job_id=job_id,
                 guild_id=guild.id,
@@ -1718,6 +1540,8 @@ class GuildReconciler:
         semaphore: asyncio.Semaphore,
         job_id: str,
         result: ReconcileResultSchema,
+        created_categories: dict[int, discord.CategoryChannel] | None = None,
+        created_channels: dict[int, discord.abc.GuildChannel] | None = None,
     ) -> None:
         """Phase 5: Reorder category and channel positions in bulk."""
         await self._emit(
@@ -1742,7 +1566,9 @@ class GuildReconciler:
             )
             if cat_id is None:
                 continue
-            existing = guild.get_channel(cat_id)
+            existing = guild.get_channel(cat_id) or (
+                created_categories.get(cat_id) if created_categories is not None else None
+            )
             if (
                 isinstance(existing, discord.CategoryChannel)
                 and existing.position != cat_spec.position
@@ -1760,7 +1586,9 @@ class GuildReconciler:
             )
             if chan_id is None:
                 continue
-            existing = guild.get_channel(chan_id)
+            existing = guild.get_channel(chan_id) or (
+                created_channels.get(chan_id) if created_channels is not None else None
+            )
             if (
                 existing is not None
                 and not isinstance(existing, discord.CategoryChannel)

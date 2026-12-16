@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from datetime import UTC, datetime
 from typing import Annotated
@@ -18,7 +19,11 @@ from app.api.deps import job_guild_key
 from app.api.discord_rest import DiscordAPIError, DiscordRestClient
 from app.api.security import decode_access_session
 from app.core.config import Settings, get_settings
-from app.core.reconcile_events import latest_reconcile_event_key, reconcile_events_channel
+from app.core.reconcile_events import (
+    latest_reconcile_event_key,
+    reconcile_events_channel,
+    reconcile_events_history_key,
+)
 from app.db.session import get_redis_client
 from app.schemas.structure import ReconcileEventSchema
 
@@ -71,17 +76,61 @@ def _parse_job_event(raw: object, guild_id: int, job_id: str) -> ReconcileEventS
     return event
 
 
+def _event_signature(event: ReconcileEventSchema) -> tuple[str, int, str, str, bool]:
+    """Return a deterministic signature for deduplicating replayed and live events."""
+    return (
+        event.timestamp.isoformat(),
+        event.phase,
+        event.level,
+        event.message,
+        event.terminal,
+    )
+
+
+async def _load_history_events(
+    redis: Redis,
+    guild_id: int,
+    job_id: str,
+) -> list[ReconcileEventSchema]:
+    """Load recent chronological events for a job from Redis if supported."""
+    lrange_fn = getattr(redis, "lrange", None)
+    if not callable(lrange_fn):
+        return []
+    call = lrange_fn(reconcile_events_history_key(job_id), 0, -1)
+    if not inspect.isawaitable(call):
+        return []
+    raw_items = await call
+    if not isinstance(raw_items, list):
+        return []
+    events: list[ReconcileEventSchema] = []
+    for raw in raw_items:
+        parsed = _parse_job_event(raw, guild_id, job_id)
+        if parsed is not None:
+            events.append(parsed)
+    return events
+
+
 async def _forward_pubsub_events(
     *,
     websocket: WebSocket,
     pubsub: PubSub,
     guild_id: int,
     job_id: str,
-    latest: ReconcileEventSchema | None,
+    initial_events: list[ReconcileEventSchema],
 ) -> None:
     """Read events from Redis Pub/Sub, validate against guild_id, and stream to client."""
-    if latest is not None:
-        await websocket.send_text(latest.model_dump_json())
+    seen: set[tuple[str, int, str, str, bool]] = set()
+    for event in initial_events:
+        sig = _event_signature(event)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        await websocket.send_text(event.model_dump_json())
+        if event.terminal:
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=1000, reason="Job completed")
+            return
+
     while True:
         message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
         if message is None:
@@ -89,8 +138,17 @@ async def _forward_pubsub_events(
             continue
 
         event = _parse_job_event(message.get("data"), guild_id, job_id)
-        if event is not None and (latest is None or event.timestamp > latest.timestamp):
-            await websocket.send_text(event.model_dump_json())
+        if event is None:
+            continue
+        sig = _event_signature(event)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        await websocket.send_text(event.model_dump_json())
+        if event.terminal:
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=1000, reason="Job completed")
+            return
 
 
 @router.websocket("/ws/guilds/{guild_id}/jobs/{job_id}")
@@ -152,6 +210,11 @@ async def stream_reconcile_job(
         latest = _parse_job_event(
             await redis.get(latest_reconcile_event_key(job_id)), guild_id, job_id
         )
+        if latest is not None and latest.terminal:
+            initial_events = [latest]
+        else:
+            history = await _load_history_events(redis, guild_id, job_id)
+            initial_events = history if history else ([latest] if latest is not None else [])
         await websocket.accept(subprotocol=protocol)
         remaining = max(0, expires_at - datetime.now(UTC).timestamp())
         async with asyncio.timeout(remaining):
@@ -162,7 +225,7 @@ async def stream_reconcile_job(
                         pubsub=pubsub,
                         guild_id=guild_id,
                         job_id=job_id,
-                        latest=latest,
+                        initial_events=initial_events,
                     )
                 ),
                 asyncio.create_task(_watch_client_disconnect(websocket)),

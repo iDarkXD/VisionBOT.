@@ -1,45 +1,48 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
-  Folder,
-  GripVertical,
-  Hash,
-  Volume2,
-  Megaphone,
-  Radio,
-  MessageSquare,
-  Plus,
+  ClipboardList,
+  DatabaseBackup,
+  LayoutGrid,
+  Palette,
+  RefreshCw,
   Rocket,
   RotateCcw,
-  RefreshCw,
-  Shield,
-  Trash2,
-  Lock,
+  Settings2,
+  ShieldAlert,
 } from "lucide-react";
 import {
   ApiClientError,
+  createGuildSnapshot,
   deployGuildTree,
   fetchGuildSnapshots,
   fetchGuildTree,
+  refreshClientBackendToken,
   rollbackGuildSnapshot,
 } from "@/lib/api";
-import {
-  PERMISSION_FLAGS,
-  colorIntToHex,
-  hasBit,
-  hexToColorInt,
-  toggleBit,
-} from "@/lib/permissions";
+import { computeTreeDiff, type TreeDiff } from "@/lib/treeDiff";
+import { BulkActionBar } from "@/components/BulkActionBar";
+import { ConfirmDeployModal } from "@/components/ConfirmDeployModal";
 import { DeployConsole } from "@/components/DeployConsole";
-import { OverwriteEditor } from "@/components/OverwriteEditor";
-import { SnapshotHistory } from "@/components/SnapshotHistory";
+import { MembersPanel } from "@/components/MembersPanel";
+import { ModuleHub, type WorkspaceModuleId } from "@/components/ModuleHub";
+import { NodeInspector } from "@/components/NodeInspector";
+import { ServerDefensePanel } from "@/components/ServerDefensePanel";
+import { ServerDesignPanel } from "@/components/ServerDesignPanel";
+import { ServerLogsPanel } from "@/components/ServerLogsPanel";
+import { ServerManagementPanel } from "@/components/ServerManagementPanel";
+import {
+  StructureTree,
+  nodeKey,
+  type DragPayload,
+  type Selection,
+} from "@/components/StructureTree";
 import type {
   CategoryNode,
   ChannelNode,
-  ChannelType,
   GuildTree,
   ReconcileEvent,
   RoleNode,
@@ -52,20 +55,23 @@ interface GuildWorkspaceProps {
   backendToken: string;
 }
 
-type Selection =
-  | { kind: "category"; key: string }
-  | { kind: "channel"; key: string }
-  | { kind: "role"; key: string }
-  | null;
+type ConfigSubTab = "structure" | "roles" | "members";
 
-type DragPayload =
-  | { kind: "category"; key: string }
-  | { kind: "channel"; key: string }
-  | { kind: "role"; key: string };
+const MODULE_NAV_ITEMS: readonly {
+  id: Exclude<WorkspaceModuleId, "hub">;
+  label: string;
+  Icon: typeof Palette;
+}[] = [
+  { id: "design", label: "Server Design", Icon: Palette },
+  { id: "config", label: "Server Configuration", Icon: Settings2 },
+  { id: "logs", label: "Server Logs", Icon: ClipboardList },
+  { id: "defense", label: "Server Defense", Icon: ShieldAlert },
+  { id: "management", label: "Server Management", Icon: DatabaseBackup },
+];
 
-function nodeKey(node: { id: string | null; temp_id: string | null }): string {
-  return node.id ?? node.temp_id ?? "";
-}
+type PendingConfirmAction =
+  | { kind: "deploy"; label?: string; diff: TreeDiff }
+  | { kind: "rollback"; snapshot: SnapshotSummary };
 
 function makeTempId(prefix: string): string {
   const random =
@@ -75,19 +81,26 @@ function makeTempId(prefix: string): string {
   return `${prefix}_${random}`;
 }
 
-function ChannelIcon({ type }: { type: ChannelType }) {
-  switch (type) {
-    case "voice":
-      return <Volume2 className="h-3.5 w-3.5 text-emerald-400" />;
-    case "announcement":
-      return <Megaphone className="h-3.5 w-3.5 text-amber-400" />;
-    case "stage":
-      return <Radio className="h-3.5 w-3.5 text-fuchsia-400" />;
-    case "forum":
-      return <MessageSquare className="h-3.5 w-3.5 text-sky-400" />;
-    default:
-      return <Hash className="h-3.5 w-3.5 text-slate-400" />;
-  }
+function sameParent(
+  a: { category_id: string | null; category_temp_id: string | null },
+  b: { category_id: string | null; category_temp_id: string | null },
+): boolean {
+  return a.category_id === b.category_id && a.category_temp_id === b.category_temp_id;
+}
+
+function reindexAffectedParents(
+  channels: ChannelNode[],
+  parents: Array<{ category_id: string | null; category_temp_id: string | null }>,
+): ChannelNode[] {
+  const counters = new Map<string, number>();
+  return channels.map((ch) => {
+    const matches = parents.some((p) => sameParent(ch, p));
+    if (!matches) return ch;
+    const key = `${ch.category_id ?? ""}|${ch.category_temp_id ?? ""}`;
+    const pos = counters.get(key) ?? 0;
+    counters.set(key, pos + 1);
+    return ch.position === pos ? ch : { ...ch, position: pos };
+  });
 }
 
 export function GuildWorkspace({
@@ -95,30 +108,52 @@ export function GuildWorkspace({
   initialSnapshots,
   backendToken,
 }: GuildWorkspaceProps) {
+  const [token, setToken] = useState(backendToken);
   const [tree, setTree] = useState<GuildTree>(initialTree);
   const [baseline, setBaseline] = useState<GuildTree>(initialTree);
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>(initialSnapshots);
   const [selection, setSelection] = useState<Selection>(null);
-  const [activeTab, setActiveTab] = useState<"structure" | "roles">("structure");
+  const [activeModule, setActiveModule] = useState<WorkspaceModuleId>("hub");
+  const [configTab, setConfigTab] = useState<ConfigSubTab>("structure");
+  const [multiCategoryKeys, setMultiCategoryKeys] = useState<Set<string>>(() => new Set());
+  const [multiChannelKeys, setMultiChannelKeys] = useState<Set<string>>(() => new Set());
+  const [multiRoleKeys, setMultiRoleKeys] = useState<Set<string>>(() => new Set());
   const [dragged, setDragged] = useState<DragPayload | null>(null);
 
   const [deployLabel, setDeployLabel] = useState("");
   const [deploying, setDeploying] = useState(false);
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
   const [busySnapshotId, setBusySnapshotId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "error" | "info"; text: string } | null>(null);
   const [activeJob, setActiveJob] = useState<{ jobId: string; wsUrl: string } | null>(null);
   const [awaitingJob, setAwaitingJob] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
-  const isDirty = JSON.stringify(tree) !== JSON.stringify(baseline);
+  const diff = useMemo(() => computeTreeDiff(baseline, tree), [baseline, tree]);
+  const isDirty = diff.hasChanges;
   const controlsLocked = deploying || busySnapshotId !== null || refreshing || awaitingJob;
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isDirty]);
+
+  const handleFeedback = useCallback((msg: { kind: "info" | "error"; text: string }) => {
+    setFeedback(msg);
+  }, []);
 
   const refreshLiveState = useCallback(async () => {
     setRefreshing(true);
     try {
       const [latestTree, latestSnapshots] = await Promise.all([
-        fetchGuildTree(tree.guild_id, backendToken),
-        fetchGuildSnapshots(tree.guild_id, backendToken),
+        fetchGuildTree(tree.guild_id, token, setToken),
+        fetchGuildSnapshots(tree.guild_id, token, setToken),
       ]);
       setTree(latestTree);
       setBaseline(latestTree);
@@ -131,28 +166,41 @@ export function GuildWorkspace({
     } finally {
       setRefreshing(false);
     }
-  }, [tree.guild_id, backendToken]);
+  }, [tree.guild_id, token]);
 
-  const handleJobComplete = useCallback((event: ReconcileEvent) => {
-    setAwaitingJob(false);
-    if (event.level === "success") {
-      setFeedback({ kind: "info", text: event.message });
-      void refreshLiveState();
-    } else {
-      setFeedback({ kind: "error", text: event.message });
+  const handleJobComplete = useCallback(
+    (event: ReconcileEvent) => {
+      setAwaitingJob(false);
+      if (event.level === "success") {
+        setFeedback({ kind: "info", text: event.message });
+        void refreshLiveState();
+      } else {
+        setFeedback({ kind: "error", text: event.message });
+      }
+    },
+    [refreshLiveState],
+  );
+
+  const ensureFreshWsToken = useCallback(async () => {
+    const fresh = await refreshClientBackendToken();
+    if (fresh) {
+      setToken(fresh);
     }
-  }, [refreshLiveState]);
+  }, []);
 
-  const handleDeploy = async () => {
+  const executeDeploy = async (label?: string) => {
     setDeploying(true);
     setFeedback(null);
     try {
+      await ensureFreshWsToken();
       const accepted = await deployGuildTree(
         tree.guild_id,
         tree,
-        backendToken,
-        deployLabel.trim() || undefined,
+        token,
+        label,
+        setToken,
       );
+      setPendingConfirm(null);
       setActiveJob({ jobId: accepted.job_id, wsUrl: accepted.ws_url });
       setAwaitingJob(true);
       setDeployLabel("");
@@ -161,6 +209,7 @@ export function GuildWorkspace({
         text: `Deployment queued (job ${accepted.job_id.slice(0, 10)}). Pre-deploy backup saved.`,
       });
     } catch (err) {
+      setPendingConfirm(null);
       setFeedback({
         kind: "error",
         text: err instanceof ApiClientError ? err.message : "Deployment request failed.",
@@ -170,11 +219,19 @@ export function GuildWorkspace({
     }
   };
 
-  const handleRollback = async (snapshotId: string) => {
+  const executeRollback = async (snapshotId: string) => {
     setBusySnapshotId(snapshotId);
     setFeedback(null);
     try {
-      const accepted = await rollbackGuildSnapshot(tree.guild_id, snapshotId, backendToken);
+      await ensureFreshWsToken();
+      const accepted = await rollbackGuildSnapshot(
+        tree.guild_id,
+        snapshotId,
+        token,
+        undefined,
+        setToken,
+      );
+      setPendingConfirm(null);
       setActiveJob({ jobId: accepted.job_id, wsUrl: accepted.ws_url });
       setAwaitingJob(true);
       setFeedback({
@@ -182,6 +239,7 @@ export function GuildWorkspace({
         text: `Rollback queued (job ${accepted.job_id.slice(0, 10)}). Streaming live progress.`,
       });
     } catch (err) {
+      setPendingConfirm(null);
       setFeedback({
         kind: "error",
         text: err instanceof ApiClientError ? err.message : "Rollback request failed.",
@@ -190,6 +248,63 @@ export function GuildWorkspace({
       setBusySnapshotId(null);
     }
   };
+
+  const handleCreateSnapshot = async (label?: string) => {
+    setCreatingSnapshot(true);
+    setFeedback(null);
+    try {
+      const created = await createGuildSnapshot(tree.guild_id, token, label, setToken);
+      setSnapshots((prev) => [created, ...prev]);
+      setFeedback({ kind: "info", text: "Manual snapshot captured in PostgreSQL." });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof ApiClientError ? err.message : "Failed to create snapshot.",
+      });
+    } finally {
+      setCreatingSnapshot(false);
+    }
+  };
+
+  const toggleMultiSelect = useCallback(
+    (kind: "category" | "channel" | "role", key: string) => {
+      const toggle = (prev: Set<string>) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      };
+      if (kind === "category") setMultiCategoryKeys(toggle);
+      else if (kind === "channel") setMultiChannelKeys(toggle);
+      else setMultiRoleKeys(toggle);
+    },
+    [],
+  );
+
+  const selectAllKind = useCallback(
+    (kind: "category" | "channel" | "role") => {
+      if (kind === "category") {
+        setMultiCategoryKeys(new Set(tree.categories.map((c) => nodeKey(c))));
+      } else if (kind === "channel") {
+        setMultiChannelKeys(new Set(tree.channels.map((c) => nodeKey(c))));
+      } else {
+        setMultiRoleKeys(
+          new Set(
+            tree.roles
+              .filter((r) => !r.is_default && !r.managed)
+              .map((r) => nodeKey(r)),
+          ),
+        );
+      }
+    },
+    [tree.categories, tree.channels, tree.roles],
+  );
+
+  const clearMultiSelect = useCallback((kind?: "category" | "channel" | "role") => {
+    if (!kind || kind === "category") setMultiCategoryKeys(new Set());
+    if (!kind || kind === "channel") setMultiChannelKeys(new Set());
+    if (!kind || kind === "role") setMultiRoleKeys(new Set());
+  }, []);
 
   // --- Mutations: Categories ---
   const addCategory = () => {
@@ -215,6 +330,19 @@ export function GuildWorkspace({
     }));
   };
 
+  const removeDraftCategory = (key: string) => {
+    setTree((prev) => ({
+      ...prev,
+      categories: prev.categories
+        .filter((c) => !(c.id === null && nodeKey(c) === key))
+        .map((c, idx) => ({ ...c, position: idx })),
+      channels: prev.channels.map((ch) =>
+        ch.category_temp_id === key ? { ...ch, category_temp_id: null } : ch,
+      ),
+    }));
+    setSelection((prev) => (prev?.kind === "category" && prev.key === key ? null : prev));
+  };
+
   const dropCategoryOnCategory = (sourceKey: string, targetKey: string) => {
     if (sourceKey === targetKey) return;
     setTree((prev) => {
@@ -234,14 +362,18 @@ export function GuildWorkspace({
   // --- Mutations: Channels ---
   const addChannel = (category: CategoryNode | null) => {
     const tempId = makeTempId("ch");
+    const parentRef = {
+      category_id: category?.id ?? null,
+      category_temp_id: category && category.id === null ? category.temp_id : null,
+    };
+    const siblingCount = tree.channels.filter((ch) => sameParent(ch, parentRef)).length;
     const created: ChannelNode = {
       id: null,
       temp_id: tempId,
       name: "new-channel",
       type: "text",
-      position: tree.channels.length,
-      category_id: category?.id ?? null,
-      category_temp_id: category && category.id === null ? category.temp_id : null,
+      position: siblingCount,
+      ...parentRef,
       topic: null,
       nsfw: false,
       slowmode_delay: 0,
@@ -262,20 +394,41 @@ export function GuildWorkspace({
     }));
   };
 
-  const dropChannelOnCategory = (channelKey: string, targetCategory: CategoryNode | null) => {
+  const removeDraftChannel = (key: string) => {
     setTree((prev) => {
-      const updated = prev.channels.map((ch) => {
-        if (nodeKey(ch) !== channelKey) return ch;
-        return {
-          ...ch,
-          category_id: targetCategory?.id ?? null,
-          category_temp_id:
-            targetCategory && targetCategory.id === null ? targetCategory.temp_id : null,
-        };
-      });
+      const target = prev.channels.find((ch) => ch.id === null && nodeKey(ch) === key);
+      const remaining = prev.channels.filter((ch) => !(ch.id === null && nodeKey(ch) === key));
       return {
         ...prev,
-        channels: updated.map((ch, idx) => ({ ...ch, position: idx })),
+        channels: target
+          ? reindexAffectedParents(remaining, [
+              { category_id: target.category_id, category_temp_id: target.category_temp_id },
+            ])
+          : remaining,
+      };
+    });
+    setSelection((prev) => (prev?.kind === "channel" && prev.key === key ? null : prev));
+  };
+
+  const dropChannelOnCategory = (channelKey: string, targetCategory: CategoryNode | null) => {
+    setTree((prev) => {
+      const source = prev.channels.find((ch) => nodeKey(ch) === channelKey);
+      if (!source) return prev;
+      const sourceParent = {
+        category_id: source.category_id,
+        category_temp_id: source.category_temp_id,
+      };
+      const targetParent = {
+        category_id: targetCategory?.id ?? null,
+        category_temp_id:
+          targetCategory && targetCategory.id === null ? targetCategory.temp_id : null,
+      };
+      const updated = prev.channels.map((ch) =>
+        nodeKey(ch) === channelKey ? { ...ch, ...targetParent } : ch,
+      );
+      return {
+        ...prev,
+        channels: reindexAffectedParents(updated, [sourceParent, targetParent]),
       };
     });
   };
@@ -289,15 +442,19 @@ export function GuildWorkspace({
       if (fromIdx === -1 || toIdx === -1) return prev;
       const target = list[toIdx];
       const [moved] = list.splice(fromIdx, 1);
-      const reassigned: ChannelNode = {
-        ...moved,
+      const sourceParent = {
+        category_id: moved.category_id,
+        category_temp_id: moved.category_temp_id,
+      };
+      const targetParent = {
         category_id: target.category_id,
         category_temp_id: target.category_temp_id,
       };
+      const reassigned: ChannelNode = { ...moved, ...targetParent };
       list.splice(toIdx, 0, reassigned);
       return {
         ...prev,
-        channels: list.map((c, idx) => ({ ...c, position: idx })),
+        channels: reindexAffectedParents(list, [sourceParent, targetParent]),
       };
     });
   };
@@ -305,6 +462,10 @@ export function GuildWorkspace({
   // --- Mutations: Roles ---
   const addRole = () => {
     const tempId = makeTempId("role");
+    const eligiblePositions = tree.roles
+      .filter((r) => !r.is_default && !r.managed && !r.protected)
+      .map((r) => r.position);
+    const nextPosition = eligiblePositions.length > 0 ? Math.max(...eligiblePositions) + 1 : 1;
     const created: RoleNode = {
       id: null,
       temp_id: tempId,
@@ -313,7 +474,7 @@ export function GuildWorkspace({
       permissions: "0",
       hoist: false,
       mentionable: false,
-      position: 1,
+      position: nextPosition,
       is_default: false,
       managed: false,
       protected: false,
@@ -330,13 +491,34 @@ export function GuildWorkspace({
     }));
   };
 
+  const removeDraftRole = (key: string) => {
+    setTree((prev) => ({
+      ...prev,
+      roles: prev.roles.filter((r) => !(r.id === null && nodeKey(r) === key)),
+      categories: prev.categories.map((c) => ({
+        ...c,
+        overwrites: c.overwrites.filter((ow) => ow.target_temp_id !== key),
+      })),
+      channels: prev.channels.map((ch) => ({
+        ...ch,
+        overwrites: ch.overwrites.filter((ow) => ow.target_temp_id !== key),
+      })),
+    }));
+    setSelection((prev) => (prev?.kind === "role" && prev.key === key ? null : prev));
+  };
+
   const dropRoleOnRole = (sourceKey: string, targetKey: string) => {
     if (sourceKey === targetKey) return;
     setTree((prev) => {
       const eligible = prev.roles
         .filter((role) => !role.is_default && !role.managed && !role.protected)
         .sort((a, b) => b.position - a.position);
-      const positions = eligible.map((role) => role.position);
+      const rawPositions = eligible.map((role) => role.position);
+      const hasDuplicates = new Set(rawPositions).size !== rawPositions.length;
+      const positions = hasDuplicates
+        ? eligible.map((_, idx) => Math.max(1, eligible.length - idx))
+        : rawPositions;
+
       const sourceIndex = eligible.findIndex((role) => nodeKey(role) === sourceKey);
       const targetIndex = eligible.findIndex((role) => nodeKey(role) === targetKey);
       if (sourceIndex === -1 || targetIndex === -1) return prev;
@@ -363,11 +545,6 @@ export function GuildWorkspace({
       ? tree.roles.find((r) => nodeKey(r) === selection.key) ?? null
       : null;
 
-  const uncategorizedChannels = tree.channels.filter(
-    (ch) => ch.category_id === null && ch.category_temp_id === null,
-  );
-  const rolesDesc = [...tree.roles].sort((a, b) => b.position - a.position);
-
   return (
     <div className="min-h-screen bg-surface-950 text-slate-100">
       <header className="sticky top-0 z-20 border-b border-slate-800 bg-surface-900/95 backdrop-blur">
@@ -385,7 +562,7 @@ export function GuildWorkspace({
                 <h1 className="text-base font-bold text-white">{tree.guild_name}</h1>
                 {isDirty && (
                   <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                    Unsaved changes
+                    Unsaved changes ({diff.totalChanges})
                   </span>
                 )}
               </div>
@@ -422,7 +599,13 @@ export function GuildWorkspace({
             </button>
             <button
               type="button"
-              onClick={handleDeploy}
+              onClick={() =>
+                setPendingConfirm({
+                  kind: "deploy",
+                  label: deployLabel.trim() || undefined,
+                  diff,
+                })
+              }
               disabled={controlsLocked || !isDirty}
               className="inline-flex items-center gap-1.5 rounded-lg bg-brand-500 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-400 disabled:opacity-50"
             >
@@ -431,12 +614,52 @@ export function GuildWorkspace({
             </button>
           </div>
         </div>
+
+        {/* Persistent 5-Module Navigation Strip */}
+        <div className="border-t border-slate-800/80 bg-surface-950/60">
+          <nav
+            aria-label="Server Modules"
+            className="mx-auto flex max-w-7xl items-center gap-1.5 overflow-x-auto px-6 py-2"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveModule("hub")}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activeModule === "hub"
+                  ? "bg-white/15 text-white ring-1 ring-white/25"
+                  : "text-slate-400 hover:bg-surface-800 hover:text-white"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              Modules Hub
+            </button>
+            <span className="h-4 w-px bg-slate-800" />
+            {MODULE_NAV_ITEMS.map(({ id, label, Icon }) => {
+              const active = activeModule === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveModule(id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    active
+                      ? "bg-brand-500 text-white"
+                      : "text-slate-400 hover:bg-surface-800 hover:text-white"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-6 py-6">
+      <main className="mx-auto max-w-7xl space-y-6 px-6 py-6">
         {feedback && (
           <div
-            className={`mb-5 rounded-xl border px-4 py-3 text-xs ${
+            className={`rounded-xl border px-4 py-3 text-xs ${
               feedback.kind === "error"
                 ? "border-rose-500/40 bg-rose-950/30 text-rose-200"
                 : "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
@@ -446,603 +669,213 @@ export function GuildWorkspace({
           </div>
         )}
 
-        <div className="grid gap-6 lg:grid-cols-12">
-          {/* Left Panel: Drag & Drop Structure / Roles */}
-          <div inert={controlsLocked} className="space-y-4 lg:col-span-5">
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-surface-900 p-1.5">
-              <button
-                type="button"
-                onClick={() => setActiveTab("structure")}
-                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  activeTab === "structure"
-                    ? "bg-brand-500 text-white"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Channels &amp; Categories ({tree.categories.length}/{tree.channels.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("roles")}
-                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  activeTab === "roles"
-                    ? "bg-brand-500 text-white"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Roles Hierarchy ({tree.roles.length})
-              </button>
+        {activeModule === "hub" && (
+          <ModuleHub
+            guildName={tree.guild_name}
+            categoriesCount={tree.categories.length}
+            channelsCount={tree.channels.length}
+            rolesCount={tree.roles.length}
+            snapshotsCount={snapshots.length}
+            unsavedChangesCount={diff.totalChanges}
+            selectedMultiCount={
+              multiCategoryKeys.size + multiChannelKeys.size + multiRoleKeys.size
+            }
+            onSelectModule={(mod) => setActiveModule(mod)}
+          />
+        )}
+
+        {activeModule === "design" && (
+          <ServerDesignPanel
+            tree={tree}
+            multiCategoryKeys={multiCategoryKeys}
+            multiChannelKeys={multiChannelKeys}
+            multiRoleKeys={multiRoleKeys}
+            onUpdateTree={setTree}
+            onFeedback={handleFeedback}
+          />
+        )}
+
+        {activeModule === "config" && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-surface-900 p-2">
+              <div className="grid flex-1 grid-cols-3 gap-1 sm:max-w-xl">
+                <button
+                  type="button"
+                  onClick={() => setConfigTab("structure")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    configTab === "structure"
+                      ? "bg-brand-500 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Channels &amp; Categories ({tree.categories.length}/{tree.channels.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfigTab("roles")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    configTab === "roles"
+                      ? "bg-brand-500 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Roles Hierarchy ({tree.roles.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfigTab("members")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    configTab === "members"
+                      ? "bg-brand-500 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Members &amp; Timeouts
+                </button>
+              </div>
             </div>
 
-            {activeTab === "structure" ? (
-              <div className="space-y-3 rounded-xl border border-slate-800 bg-surface-900 p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Drag &amp; Drop Tree
-                  </span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={addCategory}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-surface-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-surface-700"
-                    >
-                      <Plus className="h-3 w-3" />
-                      Category
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => addChannel(null)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-surface-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-surface-700"
-                    >
-                      <Plus className="h-3 w-3" />
-                      Channel
-                    </button>
-                  </div>
-                </div>
+            {configTab !== "members" && (
+              <BulkActionBar
+                tree={tree}
+                multiCategoryKeys={multiCategoryKeys}
+                multiChannelKeys={multiChannelKeys}
+                multiRoleKeys={multiRoleKeys}
+                onUpdateTree={setTree}
+                onClearAll={() => clearMultiSelect()}
+                onOpenDesign={() => setActiveModule("design")}
+              />
+            )}
 
-                {/* Uncategorized dropzone */}
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => {
-                    if (dragged?.kind === "channel") {
-                      dropChannelOnCategory(dragged.key, null);
-                      setDragged(null);
-                    }
-                  }}
-                  className="space-y-1 rounded-lg border border-dashed border-slate-800 p-2"
-                >
-                  <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Uncategorized
-                  </p>
-                  {uncategorizedChannels.map((ch) => {
-                    const key = nodeKey(ch);
-                    const isSelected = selection?.kind === "channel" && selection.key === key;
-                    return (
-                      <div
-                        key={key}
-                        draggable
-                        onDragStart={() => setDragged({ kind: "channel", key })}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
-                          e.stopPropagation();
-                          if (dragged?.kind === "channel") {
-                            dropChannelOnChannel(dragged.key, key);
-                            setDragged(null);
-                          }
-                        }}
-                        onClick={() => setSelection({ kind: "channel", key })}
-                        className={`flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition ${
-                          isSelected
-                            ? "bg-brand-500/20 text-white ring-1 ring-brand-500/60"
-                            : "bg-surface-950/60 text-slate-300 hover:bg-surface-800"
-                        } ${ch.delete ? "line-through opacity-50" : ""}`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <GripVertical className="h-3.5 w-3.5 cursor-grab text-slate-600" />
-                          <ChannelIcon type={ch.type} />
-                          <span>{ch.name}</span>
-                        </div>
-                        {ch.id === null && (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                            new
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Categories + nested channels */}
-                <div className="space-y-2.5">
-                  {tree.categories.map((cat) => {
-                    const catKey = nodeKey(cat);
-                    const isCatSelected =
-                      selection?.kind === "category" && selection.key === catKey;
-                    const childChannels = tree.channels.filter(
-                      (ch) =>
-                        (cat.id !== null && ch.category_id === cat.id) ||
-                        (cat.id === null && ch.category_temp_id === cat.temp_id),
-                    );
-
-                    return (
-                      <div
-                        key={catKey}
-                        draggable
-                        onDragStart={() => setDragged({ kind: "category", key: catKey })}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
-                          e.stopPropagation();
-                          if (dragged?.kind === "category") {
-                            dropCategoryOnCategory(dragged.key, catKey);
-                          } else if (dragged?.kind === "channel") {
-                            dropChannelOnCategory(dragged.key, cat);
-                          }
-                          setDragged(null);
-                        }}
-                        className={`rounded-lg border border-slate-800 bg-surface-950/70 p-2 ${
-                          cat.delete ? "opacity-50" : ""
-                        }`}
-                      >
-                        <div
-                          onClick={() => setSelection({ kind: "category", key: catKey })}
-                          className={`mb-1.5 flex cursor-pointer items-center justify-between rounded px-2 py-1 text-xs font-semibold ${
-                            isCatSelected
-                              ? "bg-brand-500/20 text-white"
-                              : "text-slate-200 hover:bg-surface-800"
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <GripVertical className="h-3.5 w-3.5 cursor-grab text-slate-600" />
-                            <Folder className="h-3.5 w-3.5 text-brand-400" />
-                            <span className={cat.delete ? "line-through" : ""}>{cat.name}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              addChannel(cat);
-                            }}
-                            className="rounded p-0.5 text-slate-400 hover:bg-surface-700 hover:text-white"
-                            title="Add channel to category"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-
-                        <div className="space-y-1 pl-4">
-                          {childChannels.map((ch) => {
-                            const chKey = nodeKey(ch);
-                            const isChSelected =
-                              selection?.kind === "channel" && selection.key === chKey;
-                            return (
-                              <div
-                                key={chKey}
-                                draggable
-                                onDragStart={(e) => {
-                                  e.stopPropagation();
-                                  setDragged({ kind: "channel", key: chKey });
-                                }}
-                                onDragOver={(e) => e.preventDefault()}
-                                onDrop={(e) => {
-                                  e.stopPropagation();
-                                  if (dragged?.kind === "channel") {
-                                    dropChannelOnChannel(dragged.key, chKey);
-                                    setDragged(null);
-                                  }
-                                }}
-                                onClick={() => setSelection({ kind: "channel", key: chKey })}
-                                className={`flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs ${
-                                  isChSelected
-                                    ? "bg-brand-500/20 text-white ring-1 ring-brand-500/60"
-                                    : "text-slate-300 hover:bg-surface-800"
-                                } ${ch.delete ? "line-through opacity-50" : ""}`}
-                              >
-                                <div className="flex items-center gap-2">
-                                  <GripVertical className="h-3 w-3 cursor-grab text-slate-600" />
-                                  <ChannelIcon type={ch.type} />
-                                  <span>{ch.name}</span>
-                                </div>
-                                {ch.id === null && (
-                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                    new
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+            {configTab === "members" ? (
+              <MembersPanel
+                guildId={tree.guild_id}
+                backendToken={token}
+                roles={tree.roles}
+                onTokenRefreshed={setToken}
+                onFeedback={handleFeedback}
+              />
             ) : (
-              <div className="space-y-3 rounded-xl border border-slate-800 bg-surface-900 p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Role Hierarchy (Drag to Reorder)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={addRole}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-surface-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-surface-700"
-                  >
-                    <Plus className="h-3 w-3" />
-                    Role
-                  </button>
+              <div className="grid gap-6 lg:grid-cols-12">
+                <div inert={controlsLocked} className="lg:col-span-5">
+                  <StructureTree
+                    mode={configTab}
+                    tree={tree}
+                    selection={selection}
+                    dragged={dragged}
+                    multiCategoryKeys={multiCategoryKeys}
+                    multiChannelKeys={multiChannelKeys}
+                    multiRoleKeys={multiRoleKeys}
+                    onSelect={setSelection}
+                    onToggleMultiSelect={toggleMultiSelect}
+                    onSelectAllKind={selectAllKind}
+                    onClearMultiSelect={clearMultiSelect}
+                    onDragStart={setDragged}
+                    onDragEnd={() => setDragged(null)}
+                    onAddCategory={addCategory}
+                    onAddChannel={addChannel}
+                    onAddRole={addRole}
+                    onDropCategoryOnCategory={dropCategoryOnCategory}
+                    onDropChannelOnCategory={dropChannelOnCategory}
+                    onDropChannelOnChannel={dropChannelOnChannel}
+                    onDropRoleOnRole={dropRoleOnRole}
+                  />
                 </div>
 
-                <div className="space-y-1.5">
-                  {rolesDesc.map((role) => {
-                    const rKey = nodeKey(role);
-                    const isSelected = selection?.kind === "role" && selection.key === rKey;
-                    return (
-                      <div
-                        key={rKey}
-                        draggable={!role.is_default && !role.managed && !role.protected}
-                        onDragStart={() => setDragged({ kind: "role", key: rKey })}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={(e) => {
-                          e.stopPropagation();
-                          if (dragged?.kind === "role") {
-                            dropRoleOnRole(dragged.key, rKey);
-                            setDragged(null);
-                          }
-                        }}
-                        onClick={() => setSelection({ kind: "role", key: rKey })}
-                        className={`flex cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-xs ${
-                          isSelected
-                            ? "bg-brand-500/20 text-white ring-1 ring-brand-500/60"
-                            : "bg-surface-950/70 text-slate-300 hover:bg-surface-800"
-                        } ${role.delete ? "line-through opacity-50" : ""}`}
-                      >
-                        <div className="flex items-center gap-2">
-                          {role.is_default ? (
-                            <Lock className="h-3.5 w-3.5 text-slate-600" />
-                          ) : (
-                            <GripVertical className="h-3.5 w-3.5 cursor-grab text-slate-600" />
-                          )}
-                          <span
-                            className="h-2.5 w-2.5 rounded-full"
-                            style={{ backgroundColor: colorIntToHex(role.color || 0x94a3b8) }}
-                          />
-                          <span className="font-medium">{role.name}</span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
-                          <span>pos:{role.position}</span>
-                          {role.managed && (
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-400">
-                              managed
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                <div inert={controlsLocked} className="lg:col-span-7">
+                  <section className="rounded-xl border border-slate-800 bg-surface-900 p-5">
+                    <NodeInspector
+                      selectedCategory={selectedCategory}
+                      selectedChannel={selectedChannel}
+                      selectedRole={selectedRole}
+                      roles={tree.roles}
+                      onUpdateCategory={updateCategory}
+                      onRemoveDraftCategory={removeDraftCategory}
+                      onUpdateChannel={updateChannel}
+                      onRemoveDraftChannel={removeDraftChannel}
+                      onUpdateRole={updateRole}
+                      onRemoveDraftRole={removeDraftRole}
+                    />
+                  </section>
                 </div>
               </div>
             )}
           </div>
+        )}
 
-          {/* Right Panel: Inspector + Live Deploy Console + Snapshots */}
-          <div className="space-y-5 lg:col-span-7">
-            <section inert={controlsLocked} className="rounded-xl border border-slate-800 bg-surface-900 p-5">
-              {selectedCategory && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-semibold text-white">Category Inspector</h2>
-                    {selectedCategory.id !== null && !selectedCategory.protected && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCategory(nodeKey(selectedCategory), (c) => ({
-                            ...c,
-                            delete: !c.delete,
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-950/40"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        {selectedCategory.delete ? "Undo Delete" : "Mark for Purge"}
-                      </button>
-                    )}
-                  </div>
+        {activeModule === "logs" && (
+          <ServerLogsPanel
+            guildId={tree.guild_id}
+            backendToken={token}
+            channels={tree.channels}
+            onTokenRefreshed={setToken}
+            onFeedback={handleFeedback}
+          />
+        )}
 
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-400">Category Name</label>
-                    <input
-                      type="text"
-                      value={selectedCategory.name}
-                      onChange={(e) =>
-                        updateCategory(nodeKey(selectedCategory), (c) => ({
-                          ...c,
-                          name: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 text-xs text-white focus:border-brand-500 focus:outline-none"
-                    />
-                  </div>
+        {activeModule === "defense" && (
+          <ServerDefensePanel
+            guildId={tree.guild_id}
+            backendToken={token}
+            channels={tree.channels}
+            roles={tree.roles}
+            onTokenRefreshed={setToken}
+            onFeedback={handleFeedback}
+          />
+        )}
 
-                  <OverwriteEditor
-                    overwrites={selectedCategory.overwrites}
-                    roles={tree.roles}
-                    onChange={(next) =>
-                      updateCategory(nodeKey(selectedCategory), (c) => ({
-                        ...c,
-                        overwrites: next,
-                      }))
-                    }
-                  />
-                </div>
-              )}
+        {activeModule === "management" && (
+          <ServerManagementPanel
+            guildId={tree.guild_id}
+            backendToken={token}
+            snapshots={snapshots}
+            disabled={controlsLocked}
+            busySnapshotId={busySnapshotId}
+            creatingSnapshot={creatingSnapshot}
+            onTokenRefreshed={setToken}
+            onCreateSnapshot={handleCreateSnapshot}
+            onRollback={(snap) => setPendingConfirm({ kind: "rollback", snapshot: snap })}
+            onSnapshotDeleted={(snapshotId) =>
+              setSnapshots((prev) => prev.filter((s) => s.id !== snapshotId))
+            }
+            onLoadSnapshotToDraft={(loadedTree, label) => {
+              setTree(loadedTree);
+              setSelection(null);
+              setActiveModule("config");
+              setFeedback({
+                kind: "info",
+                text: `Loaded backup '${label}' into your draft. Review and click Deploy Changes to apply.`,
+              });
+            }}
+            onFeedback={handleFeedback}
+          />
+        )}
 
-              {selectedChannel && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-semibold text-white">Channel Inspector</h2>
-                    {selectedChannel.id !== null && !selectedChannel.protected && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateChannel(nodeKey(selectedChannel), (c) => ({
-                            ...c,
-                            delete: !c.delete,
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-950/40"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        {selectedChannel.delete ? "Undo Delete" : "Mark for Purge"}
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs text-slate-400">Channel Name</label>
-                      <input
-                        type="text"
-                        value={selectedChannel.name}
-                        onChange={(e) =>
-                          updateChannel(nodeKey(selectedChannel), (c) => ({
-                            ...c,
-                            name: e.target.value,
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 text-xs text-white focus:border-brand-500 focus:outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs text-slate-400">Channel Type</label>
-                      <select
-                        value={selectedChannel.type}
-                        disabled={selectedChannel.id !== null}
-                        onChange={(e) =>
-                          updateChannel(nodeKey(selectedChannel), (c) => ({
-                            ...c,
-                            type: e.target.value as ChannelType,
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 text-xs text-white disabled:opacity-50"
-                      >
-                        <option value="text">Text</option>
-                        <option value="voice">Voice</option>
-                        <option value="announcement">Announcement</option>
-                        <option value="stage">Stage</option>
-                        <option value="forum">Forum</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-400">Topic</label>
-                    <input
-                      type="text"
-                      value={selectedChannel.topic ?? ""}
-                      onChange={(e) =>
-                        updateChannel(nodeKey(selectedChannel), (c) => ({
-                          ...c,
-                          topic: e.target.value || null,
-                        }))
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 text-xs text-white focus:border-brand-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-4 text-xs">
-                    <label className="inline-flex items-center gap-2 text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={selectedChannel.nsfw}
-                        onChange={(e) =>
-                          updateChannel(nodeKey(selectedChannel), (c) => ({
-                            ...c,
-                            nsfw: e.target.checked,
-                          }))
-                        }
-                      />
-                      NSFW
-                    </label>
-                    <label className="inline-flex items-center gap-2 text-slate-300">
-                      <span>Slowmode (s):</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={21600}
-                        value={selectedChannel.slowmode_delay}
-                        onChange={(e) =>
-                          updateChannel(nodeKey(selectedChannel), (c) => ({
-                            ...c,
-                            slowmode_delay: Math.max(0, Number(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-20 rounded border border-slate-700 bg-surface-950 px-2 py-1 text-xs text-white"
-                      />
-                    </label>
-                  </div>
-
-                  <OverwriteEditor
-                    overwrites={selectedChannel.overwrites}
-                    roles={tree.roles}
-                    onChange={(next) =>
-                      updateChannel(nodeKey(selectedChannel), (c) => ({
-                        ...c,
-                        overwrites: next,
-                      }))
-                    }
-                  />
-                </div>
-              )}
-
-              {selectedRole && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-                      <Shield className="h-4 w-4 text-brand-400" />
-                      Role Inspector
-                    </h2>
-                    {selectedRole.id !== null &&
-                      !selectedRole.is_default &&
-                      !selectedRole.managed &&
-                      !selectedRole.protected && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateRole(nodeKey(selectedRole), (r) => ({
-                              ...r,
-                              delete: !r.delete,
-                            }))
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-950/40"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          {selectedRole.delete ? "Undo Delete" : "Mark for Purge"}
-                        </button>
-                      )}
-                  </div>
-
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs text-slate-400">Role Name</label>
-                      <input
-                        type="text"
-                        disabled={selectedRole.is_default || selectedRole.managed}
-                        value={selectedRole.name}
-                        onChange={(e) =>
-                          updateRole(nodeKey(selectedRole), (r) => ({
-                            ...r,
-                            name: e.target.value,
-                          }))
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 text-xs text-white disabled:opacity-50"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs text-slate-400">Color</label>
-                      <input
-                        type="color"
-                        disabled={selectedRole.is_default || selectedRole.managed}
-                        value={colorIntToHex(selectedRole.color)}
-                        onChange={(e) =>
-                          updateRole(nodeKey(selectedRole), (r) => ({
-                            ...r,
-                            color: hexToColorInt(e.target.value),
-                          }))
-                        }
-                        className="h-9 w-full cursor-pointer rounded-lg border border-slate-700 bg-surface-950 p-1 disabled:opacity-50"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex gap-5 text-xs text-slate-300">
-                    <label className="inline-flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        disabled={selectedRole.is_default || selectedRole.managed}
-                        checked={selectedRole.hoist}
-                        onChange={(e) =>
-                          updateRole(nodeKey(selectedRole), (r) => ({
-                            ...r,
-                            hoist: e.target.checked,
-                          }))
-                        }
-                      />
-                      Display separately (Hoist)
-                    </label>
-                    <label className="inline-flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        disabled={selectedRole.is_default || selectedRole.managed}
-                        checked={selectedRole.mentionable}
-                        onChange={(e) =>
-                          updateRole(nodeKey(selectedRole), (r) => ({
-                            ...r,
-                            mentionable: e.target.checked,
-                          }))
-                        }
-                      />
-                      Mentionable
-                    </label>
-                  </div>
-
-                  <div>
-                    <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Role Permissions (BigInt Bitmask)
-                    </h4>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {PERMISSION_FLAGS.map((flag) => {
-                        const enabled = hasBit(selectedRole.permissions, flag.bit);
-                        return (
-                          <label
-                            key={flag.key}
-                            className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-surface-950/70 px-3 py-2 text-xs"
-                          >
-                            <span className="text-slate-200">{flag.label}</span>
-                            <input
-                              type="checkbox"
-                              disabled={selectedRole.managed}
-                              checked={enabled}
-                              onChange={() =>
-                                updateRole(nodeKey(selectedRole), (r) => ({
-                                  ...r,
-                                  permissions: toggleBit(r.permissions, flag.bit),
-                                }))
-                              }
-                            />
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {!selectedCategory && !selectedChannel && !selectedRole && (
-                <div className="py-10 text-center text-xs text-slate-500">
-                  Select any category, channel, or role from the left panel to inspect properties
-                  and edit BigInt permission overwrites.
-                </div>
-              )}
-            </section>
-
-            <DeployConsole
-              guildId={tree.guild_id}
-              jobId={activeJob?.jobId ?? null}
-              wsPath={activeJob?.wsUrl ?? null}
-              backendToken={backendToken}
-              onJobComplete={handleJobComplete}
-            />
-
-            <SnapshotHistory
-              snapshots={snapshots}
-              disabled={controlsLocked}
-              busySnapshotId={busySnapshotId}
-              onRollback={handleRollback}
-            />
-          </div>
+        <div className={activeModule === "management" || activeJob ? "block" : "hidden"}>
+          <DeployConsole
+            guildId={tree.guild_id}
+            jobId={activeJob?.jobId ?? null}
+            wsPath={activeJob?.wsUrl ?? null}
+            backendToken={token}
+            onJobComplete={handleJobComplete}
+            onUnlock={() => setAwaitingJob(false)}
+          />
         </div>
       </main>
+
+      <ConfirmDeployModal
+        action={pendingConfirm}
+        busy={deploying || busySnapshotId !== null}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          if (!pendingConfirm) return;
+          if (pendingConfirm.kind === "deploy") {
+            void executeDeploy(pendingConfirm.label);
+          } else {
+            void executeRollback(pendingConfirm.snapshot.id);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import time
@@ -27,10 +28,13 @@ from app.bot.core.reconciler import (
     RateGuardProtocol,
 )
 from app.core.config import get_settings
+from app.core.logging import configure_logging
 from app.core.reconcile_events import (
     JOB_EVENT_TTL_SECONDS,
+    JOB_HISTORY_MAX_EVENTS,
     latest_reconcile_event_key,
     reconcile_events_channel,
+    reconcile_events_history_key,
 )
 from app.db.models import AuditLog
 from app.db.repository import ensure_guild, upsert_resource_mapping
@@ -44,6 +48,8 @@ DEFAULT_EXTENSIONS: tuple[str, ...] = (
     "app.bot.cogs.structure",
     "app.bot.cogs.admin",
     "app.bot.cogs.moderation",
+    "app.bot.cogs.antiraid",
+    "app.bot.cogs.antinuke",
     "app.bot.cogs.logs",
 )
 
@@ -71,15 +77,6 @@ def guild_events_channel(guild_id: int) -> str:
     return f"visionbot:guild_events:{guild_id}"
 
 
-def configure_logging(level_name: str = "INFO") -> None:
-    """Configure structured logging for the VisionBOT runtime."""
-    level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    )
-
-
 def parse_owner_ids(raw: str | None) -> set[int]:
     """Parse comma-separated owner Discord IDs from environment configuration."""
     if not raw:
@@ -104,11 +101,14 @@ class VisionBotClient(commands.AutoShardedBot):
         redis_client: Redis | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         stream_name: str = "visionbot:reconcile_jobs",
+        dlq_stream_name: str = "visionbot:reconcile_dlq",
         consumer_group: str = "visionbot_workers",
         consumer_name: str = "visionbot_worker_1",
         claim_idle_ms: int = 30_000,
         recovery_defer_seconds: float = 5.0,
         max_recovery_defer_seconds: float = 60.0,
+        sync_commands_on_startup: bool = True,
+        max_deliveries: int = 10,
     ) -> None:
         intents = discord.Intents.default()
         intents.guilds = True
@@ -123,6 +123,7 @@ class VisionBotClient(commands.AutoShardedBot):
         self.redis: Redis | None = redis_client
         self.session_factory: async_sessionmaker[AsyncSession] | None = session_factory
         self._stream_name = stream_name
+        self._dlq_stream_name = dlq_stream_name
         self._consumer_group = consumer_group
         self._consumer_name = consumer_name
         self._claim_idle_ms = max(0, claim_idle_ms)
@@ -130,6 +131,8 @@ class VisionBotClient(commands.AutoShardedBot):
         self._max_recovery_defer_seconds = max(
             self._recovery_defer_seconds, max_recovery_defer_seconds
         )
+        self._sync_commands_on_startup = sync_commands_on_startup
+        self._max_deliveries = max(1, max_deliveries)
         self._deferred_until: dict[str, float] = {}
         self._next_recovery_delay: dict[str, float] = {}
         self._worker_task: asyncio.Task[None] | None = None
@@ -153,14 +156,25 @@ class VisionBotClient(commands.AutoShardedBot):
                 logger.error("Failed to load extension %s: %s", extension, exc)
                 raise
 
-        synced = await self.tree.sync()
-        logger.info("Synchronized %d application commands.", len(synced))
+        if self._sync_commands_on_startup:
+            synced = await self.tree.sync()
+            logger.info("Synchronized %d application commands.", len(synced))
 
         if self.redis is not None and self._worker_task is None:
             self._worker_task = asyncio.create_task(
                 self._reconcile_worker_loop(),
                 name="visionbot-redis-reconcile-worker",
             )
+            self._worker_task.add_done_callback(self._on_worker_task_done)
+
+    @staticmethod
+    def _on_worker_task_done(task: asyncio.Task[None]) -> None:
+        """Log unexpected termination of the background Redis Streams worker."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.critical("Redis Streams worker terminated unexpectedly: %s", exc, exc_info=exc)
 
     async def close(self) -> None:
         """Gracefully stop background Redis worker before closing Discord gateway."""
@@ -193,6 +207,10 @@ class VisionBotClient(commands.AutoShardedBot):
                 pipeline.set(
                     latest_reconcile_event_key(event.job_id), payload, ex=JOB_EVENT_TTL_SECONDS
                 )
+                history_key = reconcile_events_history_key(event.job_id)
+                pipeline.rpush(history_key, payload)
+                pipeline.ltrim(history_key, -JOB_HISTORY_MAX_EVENTS, -1)
+                pipeline.expire(history_key, JOB_EVENT_TTL_SECONDS)
                 pipeline.publish(reconcile_events_channel(event.job_id), payload)
                 pipeline.publish(guild_events_channel(event.guild_id), payload)
                 await pipeline.execute()
@@ -626,6 +644,83 @@ class VisionBotClient(commands.AutoShardedBot):
             seen_cursors.add(next_cursor)
             claim_cursor = next_cursor
 
+    async def _check_and_handle_poison_message(
+        self,
+        message_id: str,
+        fields: dict[str, Any],
+        job: ReconcileJobSchema,
+    ) -> bool:
+        """Move repeated unrecoverable deliveries to DLQ to prevent stalling workers."""
+        if self.redis is None:
+            return False
+        xpending_range_fn = getattr(self.redis, "xpending_range", None)
+        if not callable(xpending_range_fn):
+            return False
+        try:
+            pending_call = xpending_range_fn(
+                name=self._stream_name,
+                groupname=self._consumer_group,
+                min=message_id,
+                max=message_id,
+                count=1,
+            )
+            if not inspect.isawaitable(pending_call):
+                return False
+            pending = await pending_call
+        except RedisError:
+            return False
+
+        if not isinstance(pending, list) or not pending or not isinstance(pending[0], dict):
+            return False
+        times_delivered = pending[0].get("times_delivered", 0)
+        if not isinstance(times_delivered, int) or times_delivered <= self._max_deliveries:
+            return False
+
+        has_pending_intents = bool(await self._load_job_creation_intents(job.job_id))
+        if has_pending_intents and times_delivered <= self._max_deliveries * 2:
+            return False
+
+        reason = (
+            f"Job exceeded maximum delivery attempts ({times_delivered}) "
+            f"and was moved to DLQ '{self._dlq_stream_name}'."
+        )
+        logger.error("Moving poison message %s (job %s) to DLQ: %s", message_id, job.job_id, reason)
+        xadd_fn = getattr(self.redis, "xadd", None)
+        if callable(xadd_fn):
+            dlq_call = xadd_fn(
+                self._dlq_stream_name,
+                {
+                    "original_message_id": message_id,
+                    "job_id": job.job_id,
+                    "guild_id": str(job.guild_id),
+                    "times_delivered": str(times_delivered),
+                    "payload": fields.get("payload", ""),
+                },
+            )
+            if inspect.isawaitable(dlq_call):
+                await dlq_call
+
+        result = ReconcileResultSchema(
+            job_id=job.job_id,
+            guild_id=job.guild_id,
+            success=False,
+            errors=[reason],
+        )
+        await self._persist_audit_log(
+            guild=self.get_guild(job.guild_id),
+            guild_id=job.guild_id,
+            actor_id=job.actor_id,
+            job_id=job.job_id,
+            action=job.source,
+            status="dlq",
+            summary=reason,
+            details=result.model_dump(mode="json"),
+        )
+        await self._publish_job_completion(result, phase=0, message=reason)
+        await self.redis.xack(self._stream_name, self._consumer_group, message_id)
+        self._clear_deferred_message(message_id)
+        return True
+
     async def consume_stream_once(self, *, block_ms: int = 2000) -> int:
         """Read and process one eligible message without letting deferred jobs block new work."""
         if self.redis is None:
@@ -684,6 +779,9 @@ class VisionBotClient(commands.AutoShardedBot):
             self._clear_deferred_message(message_id)
             return 0
 
+        if await self._check_and_handle_poison_message(message_id, fields, job):
+            return 0
+
         try:
             await self.process_reconcile_job(job)
         except CreationRecoveryPendingError:
@@ -713,9 +811,12 @@ class VisionBotClient(commands.AutoShardedBot):
             self._consumer_name,
         )
 
+        group_ready = False
         while not self.is_closed():
             try:
-                await self._ensure_consumer_group()
+                if not group_ready:
+                    await self._ensure_consumer_group()
+                    group_ready = True
                 await self.consume_stream_once(block_ms=2000)
             except asyncio.CancelledError:
                 logger.info("Redis Streams worker cancelled; shutting down.")
@@ -723,8 +824,21 @@ class VisionBotClient(commands.AutoShardedBot):
             except CreationRecoveryPendingError as exc:
                 logger.warning("Reconciliation creation recovery deferred: %s", exc)
                 await asyncio.sleep(0.05)
+            except ResponseError as exc:
+                if "NOGROUP" in str(exc):
+                    group_ready = False
+                    logger.warning(
+                        "Redis consumer group missing; recreating '%s'.",
+                        self._consumer_group,
+                    )
+                else:
+                    logger.error("Redis stream response error: %s; retrying in 2s.", exc)
+                await asyncio.sleep(2)
             except (RedisError, SQLAlchemyError, discord.HTTPException) as exc:
                 logger.error("Reconciliation worker error: %s; retrying in 2s.", exc)
+                await asyncio.sleep(2)
+            except Exception:
+                logger.exception("Unexpected reconciliation worker error; recovering in 2s.")
                 await asyncio.sleep(2)
 
 
@@ -746,8 +860,11 @@ async def run_bot() -> None:
             redis_client=get_redis_client(settings),
             session_factory=get_session_factory(settings),
             stream_name=settings.redis_reconcile_stream,
+            dlq_stream_name=settings.redis_reconcile_dlq_stream,
             consumer_group=settings.redis_reconcile_group,
             consumer_name=settings.redis_reconcile_consumer,
+            sync_commands_on_startup=settings.discord_sync_commands_on_startup,
+            max_deliveries=settings.redis_reconcile_max_deliveries,
         )
         async with bot:
             await bot.start(token)

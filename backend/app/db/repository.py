@@ -14,11 +14,19 @@ from app.db.models import Guild, ResourceIdMapping
 async def ensure_guild(
     session: AsyncSession, *, guild_id: int, name: str, icon_hash: str | None
 ) -> None:
-    """Insert the guild if absent without overwriting existing module settings."""
+    """Insert or refresh guild metadata without overwriting dynamic module settings."""
+    now = datetime.now(UTC)
     await session.execute(
         insert(Guild)
-        .values(id=guild_id, name=name, icon_hash=icon_hash)
-        .on_conflict_do_nothing(index_elements=[Guild.id])
+        .values(id=guild_id, name=name, icon_hash=icon_hash, updated_at=now)
+        .on_conflict_do_update(
+            index_elements=[Guild.id],
+            set_={
+                "name": name,
+                "icon_hash": icon_hash,
+                "updated_at": now,
+            },
+        )
     )
 
 

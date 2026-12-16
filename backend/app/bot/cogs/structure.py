@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bot.core.snapshot import capture_guild_snapshot
-from app.db.models import GuildSnapshot
+from app.db.models import AuditLog, GuildSnapshot
 from app.db.repository import ensure_guild
 from app.schemas.structure import GuildTreeSchema
 
@@ -185,11 +185,83 @@ class StructureCog(commands.Cog):
             )
             return
 
+        session_factory = getattr(self.bot, "session_factory", None)
+        icon_hash = guild.icon.key if getattr(guild, "icon", None) is not None else None
+        if session_factory is not None:
+            pre_tree = capture_guild_snapshot(guild)
+            try:
+                async with session_factory.begin() as session:
+                    await ensure_guild(
+                        session,
+                        guild_id=guild.id,
+                        name=guild.name,
+                        icon_hash=icon_hash,
+                    )
+                    session.add(
+                        GuildSnapshot(
+                            guild_id=guild.id,
+                            kind="pre_deploy",
+                            label="Pre-apply_snapshot backup",
+                            created_by=actor.id,
+                            tree=pre_tree.model_dump(mode="json"),
+                        )
+                    )
+            except SQLAlchemyError:
+                logger.exception(
+                    "Failed to save pre_deploy snapshot before /apply_snapshot for guild %s",
+                    guild.id,
+                )
+                await interaction.followup.send(
+                    "Could not save pre_deploy backup before applying snapshot. Aborted.",
+                    ephemeral=True,
+                )
+                return
+
         result = await self.bot.reconciler.reconcile(
             guild=guild,
             plan=plan,
             actor=actor,
         )
+
+        if session_factory is not None:
+            try:
+                async with session_factory.begin() as session:
+                    await ensure_guild(
+                        session,
+                        guild_id=guild.id,
+                        name=guild.name,
+                        icon_hash=icon_hash,
+                    )
+                    roles_summary = (
+                        f"+{result.roles_created}/~{result.roles_updated}/-{result.roles_deleted}"
+                    )
+                    cats_summary = (
+                        f"+{result.categories_created}/~{result.categories_updated}"
+                        f"/-{result.categories_deleted}"
+                    )
+                    chans_summary = (
+                        f"+{result.channels_created}/~{result.channels_updated}"
+                        f"/-{result.channels_deleted}"
+                    )
+                    session.add(
+                        AuditLog(
+                            guild_id=guild.id,
+                            actor_id=actor.id,
+                            job_id=result.job_id,
+                            action="bot_command",
+                            status="success" if result.success else "partial_failure",
+                            summary=(
+                                f"/apply_snapshot: roles {roles_summary}, "
+                                f"categories {cats_summary}, channels {chans_summary}"
+                            ),
+                            details=result.model_dump(mode="json"),
+                        )
+                    )
+            except SQLAlchemyError:
+                logger.exception(
+                    "Failed to persist /apply_snapshot audit log for guild %s",
+                    guild.id,
+                )
 
         color = discord.Color.green() if result.success else discord.Color.orange()
         embed = discord.Embed(

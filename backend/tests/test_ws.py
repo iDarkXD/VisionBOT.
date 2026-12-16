@@ -275,3 +275,35 @@ async def test_deploy_streams_worker_progress_through_real_redis(
             await redis.delete(stream)
             if job_id is not None:
                 await redis.delete(job_guild_key(job_id), latest_reconcile_event_key(job_id))
+
+
+async def test_ws_replays_history_and_closes_on_terminal_event(
+    api_app: FastAPI,
+    auth_headers: dict[str, str],
+    actor_context: ActorGuildContext,
+    redis: Mock,
+) -> None:
+    api_app.state.discord_client.fetch_actor_guild_context.return_value = actor_context
+    ev1 = ReconcileEventSchema(job_id=JOB_ID, guild_id=100, phase=0, level="info", message="Start")
+    ev2 = ReconcileEventSchema(
+        job_id=JOB_ID, guild_id=100, phase=6, level="success", message="Done", terminal=True
+    )
+    redis.get.side_effect = ["100", ev1.model_dump_json()]
+    redis.lrange = AsyncMock(return_value=[ev1.model_dump_json(), ev2.model_dump_json()])
+    pubsub = Mock(subscribe=AsyncMock(), unsubscribe=AsyncMock(), aclose=AsyncMock())
+    redis.pubsub.return_value = pubsub
+
+    async with open_ws(api_app, headers=auth_headers) as output:
+        assert (await asyncio.wait_for(output.get(), timeout=2))["type"] == "websocket.accept"
+        first = ReconcileEventSchema.model_validate_json(
+            (await asyncio.wait_for(output.get(), timeout=2))["text"]
+        )
+        second = ReconcileEventSchema.model_validate_json(
+            (await asyncio.wait_for(output.get(), timeout=2))["text"]
+        )
+        closed = await asyncio.wait_for(output.get(), timeout=2)
+
+    assert first == ev1
+    assert second == ev2
+    assert closed["type"] == "websocket.close"
+    assert closed["code"] == 1000

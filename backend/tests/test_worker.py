@@ -150,3 +150,30 @@ async def test_deploy_temp_id_cannot_record_rollback_lineage(
 
     lineage.assert_not_awaited()
     checkpoint.assert_awaited_once_with(job.job_id, "channel", "rb_ch_250", 300)
+
+
+async def test_worker_moves_poison_message_to_dlq_after_max_deliveries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = Mock(spec=Redis)
+    job = make_job()
+    payload = job.model_dump_json()
+    redis.xreadgroup = AsyncMock(return_value=[("stream", [("1-0", {"payload": payload})])])
+    redis.xpending_range = AsyncMock(return_value=[{"message_id": "1-0", "times_delivered": 11}])
+    redis.hgetall = AsyncMock(return_value={})
+    redis.xadd = AsyncMock()
+    redis.xack = AsyncMock()
+    bot = VisionBotClient(redis_client=redis, max_deliveries=10)
+    monkeypatch.setattr(bot, "_persist_audit_log", AsyncMock())
+    monkeypatch.setattr(bot, "_publish_job_completion", AsyncMock())
+    process = AsyncMock()
+    monkeypatch.setattr(bot, "process_reconcile_job", process)
+
+    async with bot:
+        processed = await bot.consume_stream_once()
+
+    assert processed == 0
+    process.assert_not_awaited()
+    redis.xadd.assert_awaited_once()
+    assert redis.xadd.await_args.args[0] == "visionbot:reconcile_dlq"
+    redis.xack.assert_awaited_once_with("visionbot:reconcile_jobs", "visionbot_workers", "1-0")

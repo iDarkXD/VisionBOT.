@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import aiohttp
-from fastapi import FastAPI
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.discord_rest import DiscordRestClient
 from app.api.routes import auth, guilds, ws
 from app.api.security import validate_jwt_configuration
 from app.core.config import Settings, get_settings
-from app.db.session import close_db_and_redis, get_redis_client
+from app.core.logging import configure_logging
+from app.db.session import close_db_and_redis, get_redis_client, get_session_factory
 
 logger = logging.getLogger("visionbot.api.main")
 
@@ -23,6 +29,7 @@ logger = logging.getLogger("visionbot.api.main")
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage async aiohttp, PostgreSQL, and Redis resources cleanly."""
     settings: Settings = get_settings()
+    configure_logging(settings.log_level)
     validate_jwt_configuration(settings)
     try:
         async with aiohttp.ClientSession() as http_session:
@@ -62,6 +69,39 @@ def create_app() -> FastAPI:
     async def health_check() -> dict[str, str]:
         """Liveness probe endpoint."""
         return {"status": "ok", "service": "visionbot-api"}
+
+    @app.get("/ready", tags=["health"])
+    async def readiness_check() -> JSONResponse:
+        """Readiness probe verifying PostgreSQL and Redis connectivity."""
+        pg_status = "ok"
+        redis_status = "ok"
+        try:
+            async with asyncio.timeout(3.0):
+                session_factory = get_session_factory(settings)
+                async with session_factory() as session:
+                    await session.execute(text("SELECT 1"))
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            logger.warning("Readiness PostgreSQL check failed: %s", exc)
+            pg_status = "error"
+
+        try:
+            async with asyncio.timeout(3.0):
+                redis = getattr(app.state, "redis", None) or get_redis_client(settings)
+                await redis.ping()
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Readiness Redis check failed: %s", exc)
+            redis_status = "error"
+
+        ready = pg_status == "ok" and redis_status == "ok"
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "ready" if ready else "degraded",
+                "service": "visionbot-api",
+                "postgres": pg_status,
+                "redis": redis_status,
+            },
+        )
 
     return app
 

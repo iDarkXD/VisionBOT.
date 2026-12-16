@@ -1,20 +1,24 @@
 "use client";
 
-import { History, RotateCcw, Loader2 } from "lucide-react";
+import { History, RotateCcw, Loader2, Camera } from "lucide-react";
 import type { SnapshotSummary } from "@/types/visionbot";
 
 interface SnapshotHistoryProps {
   snapshots: SnapshotSummary[];
   disabled: boolean;
   busySnapshotId: string | null;
+  creatingSnapshot?: boolean;
   onRollback: (snapshotId: string) => void;
+  onCreateSnapshot?: () => void;
 }
 
 export function SnapshotHistory({
   snapshots,
   disabled,
   busySnapshotId,
+  creatingSnapshot = false,
   onRollback,
+  onCreateSnapshot,
 }: SnapshotHistoryProps) {
   return (
     <section className="rounded-xl border border-slate-800 bg-surface-900">
@@ -25,7 +29,24 @@ export function SnapshotHistory({
             Snapshot History
           </h3>
         </div>
-        <span className="text-[11px] text-slate-500">{snapshots.length} saved</span>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] text-slate-500">{snapshots.length} saved</span>
+          {onCreateSnapshot && (
+            <button
+              type="button"
+              disabled={disabled || creatingSnapshot}
+              onClick={onCreateSnapshot}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-surface-950 px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:border-sky-500/60 hover:text-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {creatingSnapshot ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Camera className="h-3 w-3" />
+              )}
+              Backup Now
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="max-h-64 divide-y divide-slate-800/80 overflow-y-auto">

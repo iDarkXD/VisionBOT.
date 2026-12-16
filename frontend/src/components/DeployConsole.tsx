@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Radio, CheckCircle2, AlertTriangle, XCircle, Loader2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Radio, CheckCircle2, AlertTriangle, XCircle, Loader2, Unlock } from "lucide-react";
 import { buildWsProtocols, getWsBaseUrl } from "@/lib/api";
 import type { ReconcileEvent } from "@/types/visionbot";
 
@@ -11,9 +11,14 @@ interface DeployConsoleProps {
   wsPath: string | null;
   backendToken: string;
   onJobComplete?: (event: ReconcileEvent) => void;
+  onUnlock?: () => void;
 }
 
 type ConnectionState = "idle" | "connecting" | "connected" | "closed" | "error";
+
+function eventKey(ev: ReconcileEvent): string {
+  return `${ev.timestamp}|${ev.phase}|${ev.level}|${ev.message}|${ev.terminal}`;
+}
 
 export function DeployConsole({
   guildId,
@@ -21,6 +26,7 @@ export function DeployConsole({
   wsPath,
   backendToken,
   onJobComplete,
+  onUnlock,
 }: DeployConsoleProps) {
   const [events, setEvents] = useState<ReconcileEvent[]>([]);
   const [status, setStatus] = useState<ConnectionState>("idle");
@@ -28,14 +34,31 @@ export function DeployConsole({
   const [retry, setRetry] = useState(0);
   const [finished, setFinished] = useState(false);
 
+  const onJobCompleteRef = useRef(onJobComplete);
+  onJobCompleteRef.current = onJobComplete;
+
+  const prevJobIdRef = useRef<string | null>(null);
+  const logContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (logContainerRef.current) {
+      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+    }
+  }, [events]);
+
   useEffect(() => {
     if (!jobId || !wsPath) {
+      prevJobIdRef.current = null;
       setStatus("idle");
       return;
     }
 
-    setEvents([]);
-    setFinished(false);
+    if (prevJobIdRef.current !== jobId) {
+      prevJobIdRef.current = jobId;
+      setEvents([]);
+      setFinished(false);
+    }
+
     setErrorMessage(null);
     setStatus("connecting");
 
@@ -66,13 +89,21 @@ export function DeployConsole({
           parsed?.job_id !== jobId ||
           parsed.guild_id !== guildId ||
           typeof parsed.message !== "string"
-        ) return;
-        setEvents((prev) => [...prev.slice(-199), parsed]);
+        ) {
+          return;
+        }
+        setEvents((prev) => {
+          const incomingKey = eventKey(parsed);
+          if (prev.some((existing) => eventKey(existing) === incomingKey)) {
+            return prev;
+          }
+          return [...prev.slice(-199), parsed];
+        });
         if (parsed.terminal === true && !completed) {
           completed = true;
           setFinished(true);
           socket.close(1000, "Job completed");
-          onJobComplete?.(parsed);
+          onJobCompleteRef.current?.(parsed);
         }
       } catch {
         // Ignore malformed frames
@@ -97,7 +128,7 @@ export function DeployConsole({
         socket.close(1000, "Component unmounted");
       }
     };
-  }, [guildId, jobId, wsPath, backendToken, onJobComplete, retry]);
+  }, [guildId, jobId, wsPath, backendToken, retry]);
 
   return (
     <section className="flex flex-col rounded-xl border border-slate-800 bg-surface-900">
@@ -121,7 +152,10 @@ export function DeployConsole({
         </span>
       </div>
 
-      <div className="max-h-72 min-h-[160px] space-y-1.5 overflow-y-auto p-3 font-mono text-xs">
+      <div
+        ref={logContainerRef}
+        className="max-h-72 min-h-[160px] space-y-1.5 overflow-y-auto p-3 font-mono text-xs"
+      >
         {status === "idle" && (
           <p className="py-8 text-center text-slate-500">
             Deploy a change or trigger a rollback to stream real-time 6-phase DAG logs.
@@ -141,13 +175,25 @@ export function DeployConsole({
           </div>
         )}
         {!finished && jobId && (status === "closed" || status === "error") && (
-          <button
-            type="button"
-            className="rounded border border-slate-700 px-2 py-1 text-slate-200"
-            onClick={() => setRetry((value) => value + 1)}
-          >
-            Reconnect
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:bg-surface-800"
+              onClick={() => setRetry((value) => value + 1)}
+            >
+              Reconnect
+            </button>
+            {onUnlock && (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-950/30 px-2.5 py-1 text-amber-200 hover:bg-amber-900/40"
+                onClick={onUnlock}
+              >
+                <Unlock className="h-3 w-3" />
+                Unlock Editor
+              </button>
+            )}
+          </div>
         )}
 
         {events.map((ev, index) => (

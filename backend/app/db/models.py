@@ -8,11 +8,14 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -157,5 +160,43 @@ class ResourceIdMapping(Base):
         nullable=False,
         default=_utcnow,
         onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ModerationCase(Base):
+    """Numbered per-guild moderation & AutoMod case record with strike tracking."""
+
+    __tablename__ = "moderation_cases"
+    __table_args__ = (
+        Index("ix_mod_cases_guild_created", "guild_id", "created_at"),
+        Index("ix_mod_cases_guild_target", "guild_id", "target_user_id"),
+        UniqueConstraint("guild_id", "case_number", name="uq_mod_cases_guild_number"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guilds.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    case_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    moderator_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    strikes: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default="{}",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
         server_default=func.now(),
     )

@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     discord_client_secret: str = ""
     discord_redirect_uri: str = "http://localhost:3000/api/auth/callback/discord"
     discord_owner_ids: str = ""
+    discord_sync_commands_on_startup: bool = True
 
     # PostgreSQL 16
     postgres_user: str = "visionbot"
@@ -46,8 +47,10 @@ class Settings(BaseSettings):
     redis_password: str = ""
     redis_url: str | None = None
     redis_reconcile_stream: str = "visionbot:reconcile_jobs"
+    redis_reconcile_dlq_stream: str = "visionbot:reconcile_dlq"
     redis_reconcile_group: str = "visionbot_workers"
     redis_reconcile_consumer: str = "visionbot_worker_1"
+    redis_reconcile_max_deliveries: int = Field(default=10, ge=1, le=1000)
 
     # FastAPI & JWT
     api_host: str = "0.0.0.0"

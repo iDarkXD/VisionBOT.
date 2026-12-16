@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 from pydantic import ValidationError
 
 from app.core.config import Settings
-from app.schemas.api import AuthenticatedUserSchema, GuildSummarySchema
+from app.schemas.api import (
+    AuthenticatedUserSchema,
+    GuildMemberSummarySchema,
+    GuildSummarySchema,
+)
 from app.schemas.structure import (
     CategorySchema,
     ChannelSchema,
@@ -24,8 +30,13 @@ from app.schemas.structure import (
 logger = logging.getLogger("visionbot.api.discord_rest")
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
+PERM_KICK_MEMBERS = 1 << 1
+PERM_BAN_MEMBERS = 1 << 2
 PERM_ADMINISTRATOR = 1 << 3
+PERM_MANAGE_CHANNELS = 1 << 4
 PERM_MANAGE_GUILD = 1 << 5
+PERM_MANAGE_ROLES = 1 << 28
+PERM_MODERATE_MEMBERS = 1 << 40
 
 _REST_CHANNEL_TYPE_MAP: dict[int, ChannelType] = {
     0: "text",
@@ -72,6 +83,7 @@ class ActorGuildContext:
     bot_top_role_position: int
     roles_by_id: dict[int, dict[str, Any]]
     live_tree: GuildTreeSchema
+    bot_permissions: int | None = None
 
     @property
     def actor_is_owner(self) -> bool:
@@ -223,6 +235,91 @@ def build_tree_from_rest(
     )
 
 
+def _has_role_mutations(context: ActorGuildContext, plan: GuildTreeSchema) -> bool:
+    """Return True if the plan creates, edits, reorders, or deletes any unprotected role."""
+    for role_spec in plan.roles:
+        if role_spec.id is None:
+            if not role_spec.delete:
+                return True
+            continue
+        existing = context.roles_by_id.get(role_spec.id)
+        if existing is None:
+            return True
+        is_managed = bool(existing.get("managed", False))
+        is_default = role_spec.id == context.guild_id
+        if role_spec.delete:
+            if not (role_spec.protected or is_managed or is_default):
+                return True
+            continue
+        if is_managed:
+            continue
+        if (
+            str(existing.get("name", "")) != role_spec.name
+            or int(existing.get("color", 0)) != role_spec.color
+            or int(existing.get("permissions", 0)) != role_spec.permissions
+            or bool(existing.get("hoist", False)) != role_spec.hoist
+            or bool(existing.get("mentionable", False)) != role_spec.mentionable
+            or (
+                not is_default
+                and role_spec.position > 0
+                and int(existing.get("position", 0)) != role_spec.position
+            )
+        ):
+            return True
+    return False
+
+
+def _has_channel_mutations(context: ActorGuildContext, plan: GuildTreeSchema) -> bool:
+    """Return True if the plan creates, edits, reorders, or deletes any category/channel."""
+    live_cats = {cat.id: cat for cat in context.live_tree.categories if cat.id is not None}
+    for cat_spec in plan.categories:
+        if cat_spec.id is None:
+            if not cat_spec.delete:
+                return True
+            continue
+        existing_cat = live_cats.get(cat_spec.id)
+        if existing_cat is None:
+            return True
+        if cat_spec.delete:
+            if not cat_spec.protected:
+                return True
+            continue
+        if (
+            existing_cat.name != cat_spec.name
+            or existing_cat.position != cat_spec.position
+            or _overwrite_masks(existing_cat.overwrites) != _overwrite_masks(cat_spec.overwrites)
+        ):
+            return True
+
+    live_chans = {ch.id: ch for ch in context.live_tree.channels if ch.id is not None}
+    for ch_spec in plan.channels:
+        if ch_spec.id is None:
+            if not ch_spec.delete:
+                return True
+            continue
+        existing_ch = live_chans.get(ch_spec.id)
+        if existing_ch is None:
+            return True
+        if ch_spec.delete:
+            if not ch_spec.protected:
+                return True
+            continue
+        if (
+            existing_ch.name != ch_spec.name
+            or existing_ch.position != ch_spec.position
+            or existing_ch.category_id != ch_spec.category_id
+            or ch_spec.category_temp_id is not None
+            or (existing_ch.topic or "") != (ch_spec.topic or "")
+            or existing_ch.nsfw != ch_spec.nsfw
+            or existing_ch.slowmode_delay != ch_spec.slowmode_delay
+            or (ch_spec.bitrate is not None and existing_ch.bitrate != ch_spec.bitrate)
+            or (ch_spec.user_limit is not None and existing_ch.user_limit != ch_spec.user_limit)
+            or _overwrite_masks(existing_ch.overwrites) != _overwrite_masks(ch_spec.overwrites)
+        ):
+            return True
+    return False
+
+
 def validate_plan_hierarchy(context: ActorGuildContext, plan: GuildTreeSchema) -> None:
     """Enforce Zero-Trust role hierarchy and permission-grant rules before enqueuing."""
     if not context.actor_can_manage_guild:
@@ -316,6 +413,23 @@ def validate_plan_hierarchy(context: ActorGuildContext, plan: GuildTreeSchema) -
                         f"Actor cannot grant unowned channel permissions on '{item.name}'."
                     )
 
+    has_role_mutations = _has_role_mutations(context, plan)
+    has_channel_mutations = _has_channel_mutations(context, plan)
+
+    if not context.actor_is_admin:
+        if has_role_mutations and not (context.actor_permissions & PERM_MANAGE_ROLES):
+            raise ZeroTrustDeniedError("Actor lacks Manage Roles permission to modify roles.")
+        if has_channel_mutations and not (context.actor_permissions & PERM_MANAGE_CHANNELS):
+            raise ZeroTrustDeniedError(
+                "Actor lacks Manage Channels permission to modify channels or categories."
+            )
+
+    if context.bot_permissions is not None and not (context.bot_permissions & PERM_ADMINISTRATOR):
+        if has_role_mutations and not (context.bot_permissions & PERM_MANAGE_ROLES):
+            raise ZeroTrustDeniedError("Bot lacks Manage Roles permission in this guild.")
+        if has_channel_mutations and not (context.bot_permissions & PERM_MANAGE_CHANNELS):
+            raise ZeroTrustDeniedError("Bot lacks Manage Channels permission in this guild.")
+
 
 def _overwrite_masks(
     overwrites: list[PermissionOverwriteSchema],
@@ -341,27 +455,70 @@ class DiscordRestClient:
         *,
         headers: dict[str, str],
         data: dict[str, str] | None = None,
+        json_body: dict[str, Any] | None = None,
     ) -> Any:
-        """Execute an async HTTP request against Discord REST API and parse JSON."""
+        """Execute an async HTTP request against Discord REST API with 429 retry handling."""
         url = f"{DISCORD_API_BASE}{path}"
-        try:
-            async with self._session.request(
-                method,
-                url,
-                headers=headers,
-                data=data,
-                timeout=aiohttp.ClientTimeout(total=15),
-                allow_redirects=False,
-            ) as response:
-                if not 200 <= response.status < 300:
-                    raise DiscordAPIError(
-                        response.status,
-                        f"Discord API {method} {path} returned {response.status}.",
-                    )
-                return await response.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            logger.error("Discord REST network error on %s %s: %s", method, path, exc)
-            raise DiscordAPIError(502, f"Discord API connection error: {exc}") from exc
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            try:
+                async with self._session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    data=data,
+                    json=json_body,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status == 429 and attempt + 1 < max_attempts:
+                        retry_after = 1.0
+                        header_retry = response.headers.get("Retry-After")
+                        if header_retry:
+                            try:
+                                retry_after = float(header_retry)
+                            except ValueError:
+                                retry_after = 1.0
+                        else:
+                            try:
+                                body = await response.json()
+                                if isinstance(body, dict) and "retry_after" in body:
+                                    retry_after = float(body["retry_after"])
+                            except (aiohttp.ClientError, ValueError, TypeError):
+                                retry_after = 1.0
+                        wait_seconds = min(5.0, max(0.1, retry_after))
+                        logger.warning(
+                            "Discord REST 429 on %s %s; retrying in %.2fs.",
+                            method,
+                            path,
+                            wait_seconds,
+                        )
+                        await asyncio.sleep(wait_seconds)
+                        continue
+                    if not 200 <= response.status < 300:
+                        error_preview = ""
+                        try:
+                            error_preview = (await response.text())[:200]
+                        except (aiohttp.ClientError, UnicodeDecodeError):
+                            error_preview = ""
+                        logger.warning(
+                            "Discord API %s %s returned %d: %s",
+                            method,
+                            path,
+                            response.status,
+                            error_preview,
+                        )
+                        raise DiscordAPIError(
+                            response.status,
+                            f"Discord API {method} {path} returned {response.status}.",
+                        )
+                    if response.status == 204 or response.content_length == 0:
+                        return None
+                    return await response.json()
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                logger.error("Discord REST network error on %s %s: %s", method, path, exc)
+                raise DiscordAPIError(502, f"Discord API connection error: {exc}") from exc
+        raise DiscordAPIError(429, f"Discord API {method} {path} rate-limited.")
 
     def _bot_headers(self) -> dict[str, str]:
         token = self._settings.discord_bot_token.strip()
@@ -455,22 +612,30 @@ class DiscordRestClient:
         self,
         guild_id: int,
         actor_id: int,
+        *,
+        include_channels: bool = True,
     ) -> ActorGuildContext:
         """Fetch live guild state, actor permissions, and role hierarchy from Discord REST API."""
         headers = self._bot_headers()
         bot_id = await self._get_bot_user_id()
 
-        guild_data = await self._request_json("GET", f"/guilds/{guild_id}", headers=headers)
-        roles_data = await self._request_json("GET", f"/guilds/{guild_id}/roles", headers=headers)
-        channels_data = await self._request_json(
-            "GET", f"/guilds/{guild_id}/channels", headers=headers
-        )
-        actor_member = await self._request_json(
-            "GET", f"/guilds/{guild_id}/members/{actor_id}", headers=headers
-        )
-        bot_member = await self._request_json(
-            "GET", f"/guilds/{guild_id}/members/{bot_id}", headers=headers
-        )
+        requests = [
+            self._request_json("GET", f"/guilds/{guild_id}", headers=headers),
+            self._request_json("GET", f"/guilds/{guild_id}/roles", headers=headers),
+            self._request_json("GET", f"/guilds/{guild_id}/members/{actor_id}", headers=headers),
+            self._request_json("GET", f"/guilds/{guild_id}/members/{bot_id}", headers=headers),
+        ]
+        if include_channels:
+            requests.append(
+                self._request_json("GET", f"/guilds/{guild_id}/channels", headers=headers)
+            )
+
+        responses = await asyncio.gather(*requests)
+        guild_data = responses[0]
+        roles_data = responses[1]
+        actor_member = responses[2]
+        bot_member = responses[3]
+        channels_data = responses[4] if include_channels else []
 
         owner_id = int(guild_data["owner_id"])
         roles_by_id = {int(role["id"]): role for role in roles_data}
@@ -482,7 +647,7 @@ class DiscordRestClient:
             member_role_ids=actor_member.get("roles", []),
             roles_by_id=roles_by_id,
         )
-        _bot_perms, bot_top = _compute_member_permissions_and_top_role(
+        bot_perms, bot_top = _compute_member_permissions_and_top_role(
             guild_id=guild_id,
             owner_id=owner_id,
             member_id=bot_id,
@@ -507,4 +672,175 @@ class DiscordRestClient:
             bot_top_role_position=bot_top,
             roles_by_id=roles_by_id,
             live_tree=live_tree,
+            bot_permissions=bot_perms,
+        )
+
+    @staticmethod
+    def _parse_member_summary(raw_member: dict[str, Any]) -> GuildMemberSummarySchema | None:
+        """Normalize a Discord REST guild member payload into GuildMemberSummarySchema."""
+        user = raw_member.get("user")
+        if not isinstance(user, dict) or "id" not in user:
+            return None
+        username = str(user.get("username") or user["id"])[:100]
+        display_raw = raw_member.get("nick") or user.get("global_name") or username
+        display_name = str(display_raw)[:100]
+        role_ids = [
+            int(role_id)
+            for role_id in raw_member.get("roles", [])
+            if isinstance(role_id, int | str) and str(role_id).isdecimal()
+        ]
+        joined_raw = raw_member.get("joined_at")
+        timeout_raw = raw_member.get("communication_disabled_until")
+        return GuildMemberSummarySchema(
+            user_id=int(user["id"]),
+            username=username,
+            display_name=display_name,
+            avatar=user.get("avatar"),
+            bot=bool(user.get("bot", False)),
+            role_ids=role_ids,
+            joined_at=joined_raw,
+            communication_disabled_until=timeout_raw,
+        )
+
+    async def fetch_guild_members(
+        self,
+        guild_id: int,
+        *,
+        limit: int = 100,
+    ) -> list[GuildMemberSummarySchema]:
+        """List live guild members from Discord REST API."""
+        clamped_limit = max(1, min(1000, int(limit)))
+        raw_members = await self._request_json(
+            "GET",
+            f"/guilds/{guild_id}/members?limit={clamped_limit}",
+            headers=self._bot_headers(),
+        )
+        if not isinstance(raw_members, list):
+            return []
+        members: list[GuildMemberSummarySchema] = []
+        for item in raw_members:
+            if not isinstance(item, dict):
+                continue
+            parsed = self._parse_member_summary(item)
+            if parsed is not None:
+                members.append(parsed)
+        return members
+
+    async def fetch_guild_member(self, guild_id: int, member_id: int) -> GuildMemberSummarySchema:
+        """Fetch a single live guild member from Discord REST API."""
+        raw_member = await self._request_json(
+            "GET",
+            f"/guilds/{guild_id}/members/{member_id}",
+            headers=self._bot_headers(),
+        )
+        if not isinstance(raw_member, dict):
+            raise DiscordAPIError(502, "Invalid Discord guild member response.")
+        parsed = self._parse_member_summary(raw_member)
+        if parsed is None:
+            raise DiscordAPIError(502, "Discord guild member payload missing user object.")
+        return parsed
+
+    async def update_member_roles(
+        self,
+        guild_id: int,
+        member_id: int,
+        role_ids: list[int],
+        *,
+        reason: str | None = None,
+    ) -> GuildMemberSummarySchema:
+        """Replace a guild member's assigned role list via Discord REST API."""
+        headers = {**self._bot_headers(), "Content-Type": "application/json"}
+        if reason and reason.strip():
+            headers["X-Audit-Log-Reason"] = quote(reason.strip()[:512])
+        raw_member = await self._request_json(
+            "PATCH",
+            f"/guilds/{guild_id}/members/{member_id}",
+            headers=headers,
+            json_body={"roles": [str(role_id) for role_id in role_ids]},
+        )
+        if isinstance(raw_member, dict):
+            parsed = self._parse_member_summary(raw_member)
+            if parsed is not None:
+                return parsed
+        return await self.fetch_guild_member(guild_id, member_id)
+
+    async def timeout_member(
+        self,
+        guild_id: int,
+        member_id: int,
+        duration_minutes: int,
+        *,
+        reason: str | None = None,
+    ) -> GuildMemberSummarySchema:
+        """Apply or clear a member's communication timeout via Discord REST API."""
+        headers = {**self._bot_headers(), "Content-Type": "application/json"}
+        if reason and reason.strip():
+            headers["X-Audit-Log-Reason"] = quote(reason.strip()[:512])
+        until_iso: str | None = None
+        if duration_minutes > 0:
+            until_iso = (datetime.now(UTC) + timedelta(minutes=duration_minutes)).isoformat()
+        raw_member = await self._request_json(
+            "PATCH",
+            f"/guilds/{guild_id}/members/{member_id}",
+            headers=headers,
+            json_body={"communication_disabled_until": until_iso},
+        )
+        if isinstance(raw_member, dict):
+            parsed = self._parse_member_summary(raw_member)
+            if parsed is not None:
+                return parsed
+        return await self.fetch_guild_member(guild_id, member_id)
+
+    async def kick_member(
+        self,
+        guild_id: int,
+        member_id: int,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        """Kick a member from the guild via Discord REST API."""
+        headers = self._bot_headers()
+        if reason and reason.strip():
+            headers["X-Audit-Log-Reason"] = quote(reason.strip()[:512])
+        await self._request_json(
+            "DELETE",
+            f"/guilds/{guild_id}/members/{member_id}",
+            headers=headers,
+        )
+
+    async def ban_member(
+        self,
+        guild_id: int,
+        member_id: int,
+        *,
+        reason: str | None = None,
+        delete_message_seconds: int = 0,
+    ) -> None:
+        """Ban a user from the guild via Discord REST API."""
+        headers = {**self._bot_headers(), "Content-Type": "application/json"}
+        if reason and reason.strip():
+            headers["X-Audit-Log-Reason"] = quote(reason.strip()[:512])
+        await self._request_json(
+            "PUT",
+            f"/guilds/{guild_id}/bans/{member_id}",
+            headers=headers,
+            json_body={"delete_message_seconds": max(0, min(604800, delete_message_seconds))},
+        )
+
+    async def patch_channel(
+        self,
+        channel_id: int,
+        payload: dict[str, Any],
+        *,
+        reason: str | None = None,
+    ) -> None:
+        """Patch a guild channel's properties (e.g., slowmode lockdown) via Discord REST API."""
+        headers = {**self._bot_headers(), "Content-Type": "application/json"}
+        if reason and reason.strip():
+            headers["X-Audit-Log-Reason"] = quote(reason.strip()[:512])
+        await self._request_json(
+            "PATCH",
+            f"/channels/{channel_id}",
+            headers=headers,
+            json_body=payload,
         )
